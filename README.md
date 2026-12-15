@@ -111,6 +111,9 @@ tokensaver uninstall     # remove it completely
 - It adds its own settings next to yours, keeps a backup, and changes nothing
   else. If your company already sends Claude through its own gateway,
   TokenSaver works with it or stays out of the way.
+- If Anthropic ever refuses a request TokenSaver changed, it sends the request
+  again exactly as Claude Code wrote it, and that session goes back to plain
+  Claude. Claude Code never sees the error.
 - `tokensaver uninstall` removes everything and puts back anything it
   replaced.
 
@@ -173,6 +176,15 @@ Trimmed output can't be read back from the conversation, but the files are
 still on disk and commands can be run again, so Claude re-reads what it needs.
 If Claude starts re-reading files or re-running commands more often after
 trimming, TokenSaver turns the break-time trimming off and tells you.
+
+Since Claude Code 2.1.334 (December 2026), Claude Code itself summarizes a
+conversation once it reaches about 367K tokens on 1M-context models, where
+before it waited until about 967K. So sessions no longer grow as big, and
+break-time trims save less than they did on older histories.
+`tokensaver --benchmark` shows how much of your result came from requests past
+that size. TokenSaver doesn't change this setting (`/autocompact` in Claude
+Code does). Whether its trims also delay Claude Code's summary hasn't been
+measured yet.
 
 ## Local AI on powerful computers
 

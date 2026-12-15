@@ -186,9 +186,12 @@ class RememberTest(Base):
 
     def test_return_settles_kept_and_resets_warm(self):
         self.on()
-        ka._SESSIONS["s"] = session(at(9, 12), bumps=2, spent=0.12, last_bump=at(9, 13.9))
-        ka._WARM["s"] = at(9, 13.9)
-        self.remember(t=at(9, 14.5))
+        # Relative to now: break records older than 60 days are pruned against the real clock
+        # (a fixed October date made this test fail from 2026-12-08).
+        noon = time.time() - 6 * H
+        ka._SESSIONS["s"] = session(noon, bumps=2, spent=0.12, last_bump=noon + 1.9 * H)
+        ka._WARM["s"] = noon + 1.9 * H
+        self.remember(t=noon + 2.5 * H)
         b = ka.load_state()["breaks"][-1]
         self.assertTrue(b["kept"])
         self.assertAlmostEqual(b["saved"], 300_000 * (8 - 0.2) / 1e6, places=3)

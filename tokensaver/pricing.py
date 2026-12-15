@@ -19,7 +19,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date
 
-VERIFIED = "2026-10-09"
+VERIFIED = "2026-12-15"
 STALE_AFTER_DAYS = 60
 
 
@@ -47,6 +47,7 @@ class Resolution:
 
 # Exact IDs as they appear in transcripts, newest first within each family.
 PRICES: dict[str, Price] = {
+    "claude-fable-5-2":  Price(8.0,  40.0, 10.00, 16.0, 0.20),
     "claude-fable-5-1":  Price(10.0, 50.0, 12.50, 20.0, 0.25),
     "claude-fable-5":    Price(10.0, 50.0, 12.50, 20.0, 1.00),
     "claude-opus-5-5":   Price(4.0,  20.0, 5.00,  8.0,  0.20),
@@ -55,8 +56,15 @@ PRICES: dict[str, Price] = {
     "claude-sonnet-5-5": Price(2.0,  10.0, 2.50,  4.0,  0.10),
     "claude-sonnet-5":   Price(2.0,  10.0, 2.50,  4.0,  0.20),
     "claude-sonnet-4-6": Price(3.0,  15.0, 3.75,  6.0,  0.30),
+    # Two-tier: $0.10/$0.50 up to 100K prompt tokens, 5x above. Priced at the upper tier
+    # (rule 2: overstate); `resolve` marks it assumed. Rarely a main-conversation model.
+    "claude-haiku-5-5":  Price(0.50, 2.50, 0.625, 1.0,  0.05),
     "claude-haiku-4-5":  Price(1.0,  5.0,  1.25,  2.0,  0.10),
 }
+
+# Rows whose real price depends on the prompt's size; the row above is the dearest tier.
+TIERED = {"claude-haiku-5-5": "two-tier price (prompts over 100K cost 5x); priced at the "
+                              "over-100K tier, which overstates smaller prompts"}
 
 # Bare family names accepted in settings.json ("model": "opus[1m]").
 #
@@ -100,6 +108,8 @@ def resolve(model: str) -> Resolution:
         return Resolution(Price(0, 0, 0, 0, 0), base, reason="local runtime; not billed by Anthropic")
 
     if base in PRICES:
+        if base in TIERED:
+            return Resolution(PRICES[base], base, assumed=True, reason=TIERED[base])
         return Resolution(PRICES[base], base)
 
     # Bare family name from settings.json, e.g. "opus".
@@ -111,10 +121,11 @@ def resolve(model: str) -> Resolution:
                                  f"the alias names and the answer depends on its version; "
                                  f"`doctor` compares this against what the proxy saw")
 
-    # Dated snapshot, e.g. claude-haiku-4-5-20251001.
+    # Dated snapshot, e.g. claude-haiku-4-5-20251001. Eight digits only: a short tail is a
+    # version (claude-fable-5-2 once resolved here as claude-fable-5, at 5x its read price).
     head, _, tail = base.rpartition("-")
-    if tail.isdigit() and head in PRICES:
-        return Resolution(PRICES[head], head)
+    if len(tail) == 8 and tail.isdigit() and head in PRICES:
+        return resolve(head)
 
     # Unknown but recognisably in a known family: overstate rather than skip.
     fam = _family(base)

@@ -89,9 +89,21 @@ def render(sessions: list[Session], cwd: Path | None = None) -> str:
         L.append("  model setting:      <not set> (Claude Code default)")
 
     window = merged.get("autoCompactWindow")
+    env_window = os.environ.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW") or \
+        (merged.get("env") or {}).get("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
+    per_model = {m: s.get("autoCompactWindow") for m, s in (merged.get("modelSettings") or {}).items()
+                 if isinstance(s, dict) and "autoCompactWindow" in s}
+    if env_window:
+        L.append(f"  auto-compaction:    CLAUDE_CODE_AUTO_COMPACT_WINDOW={env_window} (wins over settings)")
+    if per_model:
+        L.append("  per-model window:   " + ", ".join(f"{m} {v}" for m, v in sorted(per_model.items())))
     if window is None:
-        L.append(f"  autoCompactWindow:  <not set> -> compacts near the model's limit "
-                 f"(~967k on 1M-context models)")
+        from .cachettl import claude_version
+        version = claude_version()
+        shown = ".".join(map(str, version)) if version else "unknown"
+        L.append(f"  autoCompactWindow:  <not set> -> Claude Code's 'auto': ~400k on 1M-context models "
+                 f"(compacts near 367k) from Claude Code 2.1.334, rolling out; ~967k before "
+                 f"(installed: {shown})")
     elif not isinstance(window, int) or not (WINDOW_MIN <= window <= WINDOW_MAX):
         L.append(f"  autoCompactWindow:  {window!r}  <-- OUT OF RANGE "
                  f"({WINDOW_MIN:,}-{WINDOW_MAX:,}); Claude Code may ignore it")

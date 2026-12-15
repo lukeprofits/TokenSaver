@@ -76,6 +76,18 @@ class Upstream(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(payload)
             return
+        # refuse_edit: 400 unless the body still holds the ANSI escape the format pass removes
+        # (a rewrite the API refuses); refuse_all: 400 whatever is sent.
+        if ("refuse_edit" in self.path and b"\\u001b" not in body) or "refuse_all" in self.path:
+            payload = json.dumps({"type": "error", "error": {
+                "type": "invalid_request_error",
+                "message": "messages.2.content.0: refused by the stub"}}).encode()
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         if "bind400" in self.path:
             try:
                 th = json.loads(body).get("thinking") or {}
@@ -1014,6 +1026,42 @@ def main() -> int:
               st == 400 and b"nonexistent-model not found" in out400
               and json.loads(RECEIVED[-1]["body"]).get("thinking", {}).get("block_binding") is None,
               "Claude Code's error recovery matches on the upstream's wording")
+        # A 400 on bytes we changed must never reach Claude Code (2.1.334+ then drops the
+        # session's earlier thinking for good): resend Claude Code's own body once.
+        b20r = dict(b20, messages=[
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "tr1", "name": "Bash",
+                                               "input": {"command": "make"}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tr1",
+                                          "content": "log   \n\x1b[31mred\x1b[0m\nend  "}]}])
+        raw20r = json.dumps(b20r).encode()
+        h20r = dict(headers, **{"x-claude-code-session-id": "s20-refused"})
+        n0 = len(RECEIVED)
+        st, _, _, _ = post(base + "/v1/messages?refuse_edit", raw20r, h20r)
+        tries = RECEIVED[n0:]
+        check("a refused rewrite is resent once as Claude Code sent it, and the client gets the reply",
+              st == 200 and len(tries) == 2 and tries[0]["body"] != raw20r and tries[1]["body"] == raw20r
+              and "s20-refused" in proxy._FELL_BACK,
+              "a bug in a pass would reach Claude Code as a 400 and cost the session its thinking")
+        n0 = len(RECEIVED)
+        post(base + "/v1/messages?refuse_edit", raw20r, h20r)
+        check("that session is relayed plain from then on",
+              len(RECEIVED) - n0 == 1 and RECEIVED[-1]["body"] == raw20r, "it would be refused every turn")
+        h20a = dict(headers, **{"x-claude-code-session-id": "s20-refused-all"})
+        n0 = len(RECEIVED)
+        st, _, outa, _ = post(base + "/v1/messages?refuse_all", raw20r, h20a)
+        check("when Claude Code's own body is refused too, that error is relayed and nothing falls back",
+              st == 400 and b"refused by the stub" in outa and len(RECEIVED) - n0 == 2
+              and "s20-refused-all" not in proxy._FELL_BACK,
+              "plain Claude would have got that same error")
+        raw20u = json.dumps(dict(b20r, messages=b20r["messages"][:1])).encode()
+        n0 = len(RECEIVED)
+        st, _, _, _ = post(base + "/v1/messages?refuse_all", raw20u,
+                           dict(headers, **{"x-claude-code-session-id": "s20-untouched"}))
+        check("a 400 on bytes we did not change is relayed with no retry",
+              st == 400 and len(RECEIVED) - n0 == 1, "a pointless second request")
+        proxy._FELL_BACK.discard("s20-refused")
+        proxy.config.set_section("fallback", {})
         post(base + "/v1/messages", json.dumps(b20).encode(),
              dict(headers, **{"x-claude-code-session-id": "s20-mon"}))
         check("rewritten requests ask the API to report failing thinking blocks (header only)",

@@ -74,6 +74,9 @@ from . import __version__, audit, background as bg, cachettl, compress, config, 
 # Tokens per signature char when this machine can't measure (see thinking_factors):
 # the one default, kept with its history in background.TOKENS_PER_SIGNATURE_CHAR.
 DEFAULT_SIG_FACTOR = bg.TOKENS_PER_SIGNATURE_CHAR
+# Claude Code 2.1.334 (2026-12-01): 'auto' auto-compaction is ~400K on 1M-context models and
+# compacts at about this size (code.claude.com model-config; rolling out).
+AUTO_COMPACT_AT = 367_000
 COUNT_URL = "https://api.anthropic.com/v1/messages/count_tokens"
 OUT_DIR = names.home() / "benchmark"
 
@@ -1062,7 +1065,8 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
         if n:
             bump_events.append((last, n))
 
-    def price(sizes, rebuilt, warm=frozenset(), bumps=(), t=ttls, parts=None) -> float:
+    def price(sizes, rebuilt, warm=frozenset(), bumps=(), t=ttls, parts=None, only=None) -> float:
+        """`only`: request indexes to count (all when None); the cache walk still sees every one."""
         cost, prev = 0.0, None
         for k, (r, size, p) in enumerate(zip(reqs, sizes, prices)):
             gap = sim._ts(r.timestamp) - sim._ts(reqs[k - 1].timestamp) if k else 0
@@ -1074,13 +1078,14 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
                 hit = min(shared, size)
             else:
                 hit = min(prev, size)
-            cost += (hit * p.read + (size - hit) * cachettl.write_price(p, t[k]) + r.out * p.out) / 1e6
+            if only is None or k in only:
+                cost += (hit * p.read + (size - hit) * cachettl.write_price(p, t[k]) + r.out * p.out) / 1e6
             if parts is not None:              # the model's token split, to set beside the real one
                 parts["read"] = parts.get("read", 0) + hit
                 parts["write"] = parts.get("write", 0) + size - hit
             prev = size
         # a bump reads the context its session had then
-        return cost + sum(n * sizes[i] * prices[i].read / 1e6 for i, n in bumps)
+        return cost + sum(n * sizes[i] * prices[i].read / 1e6 for i, n in bumps if only is None or i in only)
 
     if through:
         if not plain_at or floor_now() is None:
@@ -1103,6 +1108,9 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
     # What the kept-warm returns would otherwise have paid: the cached part written again.
     kept_saved = sum(min(ours[k - 1], ours[k]) * (prices[k].write_1h - prices[k].read) / 1e6
                      for k in kept_warm if k not in rebuilt)
+    # Requests past the size Claude Code 2.1.334+ compacts at (its 'auto' window on 1M models):
+    # those sessions no longer grow this big, so this share of the saving may not recur.
+    big_k = {k for k, s in enumerate(plain) if s > AUTO_COMPACT_AT}
     model_parts: dict[str, int] = {}
     price([r.context for r in reqs], set(), parts=model_parts)      # what was billed, as modelled
     return {"requests": len(reqs), "model": model, "breaks": breaks, "counted": len(removed_at),
@@ -1122,6 +1130,10 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
             "ours_cost_factor_hi": round(price(ours_hi, rebuilt, kept_warm, bump_events, ours_ttls), 4),
             # plain Claude Code with only the cache lifetime changed: that part of the saving
             "plain_cost_ours_ttl": round(price(plain, set(), t=ours_ttls), 4),
+            "over_auto_compact": {"requests": len(big_k),
+                                  "plain_cost": round(price(plain, set(), only=big_k), 4),
+                                  "ours_cost": round(price(ours, rebuilt, kept_warm, bump_events,
+                                                           ours_ttls, only=big_k), 4)},
             "keepalive_bumps": sum(n for _, n in bump_events), "keepalive_kept": len(kept_warm),
             "keepalive_cost": round(bump_cost, 4), "keepalive_saved": round(kept_saved, 4),
             "thinking_chars_removed": sum(sig_rem), "real_cost": round(real, 4),
@@ -1375,6 +1387,22 @@ def cache_lifetime_line(rows: list[dict], decision: dict | None = None, main_ttl
     return (f" cache lifetime: {ran}; TokenSaver sets 1 hour for the main conversation (included above): "
             f"${plain:,.2f} -> ${with_1h:,.2f} on its own, and keep-alive then applies"
             f"{acc}; chosen on this same history")
+
+
+def auto_compact_line(rows: list[dict]) -> str:
+    """How much of the result came from requests past Claude Code's newer auto-compaction size."""
+    over = [r["over_auto_compact"] for r in rows if r.get("over_auto_compact")]
+    n = sum(o["requests"] for o in over)
+    if not n:
+        return f" sessions past {AUTO_COMPACT_AT // 1000}K tokens: none"
+    plain = sum(r.get("plain_cost", 0) for r in rows)
+    saved = plain - sum(r.get("ours_cost", 0) for r in rows)
+    o_plain = sum(o["plain_cost"] for o in over)
+    o_saved = o_plain - sum(o["ours_cost"] for o in over)
+    share = f"{100 * o_saved / saved:.0f}% of the saving" if saved > 0 else f"${o_saved:,.2f} of the saving"
+    return (f" requests past {AUTO_COMPACT_AT // 1000}K tokens: {n:,} ({100 * o_plain / plain if plain else 0:.0f}% of the "
+            f"plain cost, {share}); Claude Code 2.1.334+ compacts sessions before this size by "
+            f"default, so expect that part to shrink")
 
 
 def keepalive_line(rows: list[dict], ends) -> str:
@@ -1811,6 +1839,7 @@ def run(step: int = 8, since: str | None = None, yes: bool = False, out: Path | 
                  + ", ".join(f"{v} at level {k}" for k, v in sorted(count.escalated.items()))]
                 if count.escalated else []),
               keepalive_line(ok, ka_ends),
+              auto_compact_line(ok),
               # no same-quote nesting inside f-strings: Python before 3.12 (macOS's own 3.9) rejects it
               " thinking: " + ", ".join(f"{_version(m)} {fa['value']:.3f} ({fa['source']})"
                                         for m, fa in factors.items()),

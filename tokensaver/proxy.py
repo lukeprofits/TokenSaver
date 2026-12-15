@@ -1045,8 +1045,13 @@ def _watch(session: str | None, request_class: str | None, path: str,
         why = f"{w['zero']} warm requests in a row read no cache"
     elif sum(w["errors"]) >= FALLBACK_ERRORS[0]:
         why = f"{sum(w['errors'])} rewrite errors in the last {len(w['errors'])} requests"
-    if not why:
-        return
+    if why:
+        _fall_back(session, why)
+
+
+def _fall_back(session: str, why: str) -> None:
+    """Stop rewriting this session (and everywhere after FALLBACK_GLOBAL). Never raises."""
+    now = time.time()
     _FELL_BACK.add(session)
     st = config.section("fallback")
     recent = [e for e in st.get("events", []) if now - e.get("t", 0) < FALLBACK_GLOBAL[1]]
@@ -2062,6 +2067,64 @@ class Handler(BaseHTTPRequestHandler):
         out["Accept-Encoding"] = "identity"
         return out
 
+    def _recover(self, exc, sent: bytes, body: bytes | None, headers: dict, session: str | None, send):
+        """A 400/422 on a /v1/messages request -> (response, status, bytes sent last).
+
+        A preserved-thinking 400 is retried once with drop_block (see `_BINDING_ERR`). Any other
+        refusal of bytes we changed is resent once as Claude Code's own body: since 2.1.334 Claude
+        Code answers an unknown 400 by dropping the session's earlier thinking for good, so our
+        mistake must never reach it. If that body passes, the session falls back to plain relay;
+        if it fails too, its error is what plain Claude would have got, and that is relayed."""
+        def attempt(data: bytes, hdrs: dict):
+            try:
+                r = send(data, hdrs)
+                return r, r.status, b""
+            except urllib.error.HTTPError as e:
+                try:
+                    p = e.read()
+                except Exception:
+                    p = b""
+                return _Buffered(e, p), e.code, p
+
+        def binding(status: int, payload: bytes) -> bool:
+            return status == 400 and any(m in payload.decode("utf-8", "replace") for m in _BINDING_ERR)
+
+        def with_drop(data: bytes, response, status: int):
+            retry = _with_drop_block(data)
+            if retry is None or retry == data:
+                return response, status, data
+            self._rewrite_stats["binding_retry"] = True
+            r, s, _ = attempt(retry, _add_beta(headers))
+            return r, s, retry
+
+        try:
+            payload = exc.read()
+        except Exception:
+            payload = b""
+        response, status = _Buffered(exc, payload), exc.code
+        text = payload.decode("utf-8", "replace")
+        if binding(status, payload):
+            if _with_drop_block(sent) not in (None, sent):
+                _set_drop_block(session, text)
+            return with_drop(sent, response, status)
+        own = body
+        if body and _drop_block_on(session):
+            own = _with_drop_block(body) or body
+        try:
+            ours = bool(body) and own != sent and json.loads(own) != json.loads(sent)
+        except ValueError:
+            ours = False
+        if not ours:
+            return response, status, sent           # nothing we changed: relay as it came
+        self._rewrite_stats["refused"] = f"{status}: {text[:300]}"
+        r, s, p = attempt(own, headers)
+        if binding(s, p):
+            _set_drop_block(session, p.decode("utf-8", "replace"))
+            r, s, own = with_drop(own, r, s)
+        if s < 400 and session:
+            _fall_back(session, f"a rewritten request was refused ({status}): {text[:200]}")
+        return r, s, own
+
     def _relay(self, method: str) -> None:
         with _INFLIGHT_LOCK:
             _INFLIGHT[0] += 1
@@ -2106,26 +2169,12 @@ class Handler(BaseHTTPRequestHandler):
             # so wrapping or rewriting an error breaks the retry path. The one
             # exception is a preserved-thinking 400 (see `_BINDING_ERR`).
             response, status = exc, exc.code
-            if status == 400 and messages_call and REWRITE == "forward":
+            if status in (400, 422) and messages_call and REWRITE == "forward":
                 try:
-                    payload = exc.read()
-                except Exception:
-                    payload = b""
-                response = _Buffered(exc, payload)
-                text = payload.decode("utf-8", "replace")
-                retry = _with_drop_block(sent) if any(m in text for m in _BINDING_ERR) else None
-                if retry is not None and retry != sent:
-                    _set_drop_block(session, text)
-                    self._rewrite_stats["binding_retry"] = True
-                    sent = retry
-                    try:
-                        response = send(retry, _add_beta(headers))
-                        status = response.status
-                    except urllib.error.HTTPError as exc2:
-                        response, status = exc2, exc2.code
-                    except Exception as exc2:
-                        self._fail(exc2)
-                        return
+                    response, status, sent = self._recover(exc, sent, body, headers, session, send)
+                except Exception as exc2:
+                    self._fail(exc2)
+                    return
         except Exception as exc:
             self._fail(exc)
             return
@@ -2682,6 +2731,8 @@ def stats(limit: int = 12) -> str:
             acc["dropped"] = acc.get("dropped", 0) + int(meta["thinking_dropped"])
         if rw.get("binding_retry"):
             acc["binding_retry"] = acc.get("binding_retry", 0) + 1
+        if rw.get("refused"):
+            acc["refused"] = acc.get("refused", 0) + 1
 
     lines = [f"Proxied requests: {len(rows):,} across {len(sessions)} session(s)", ""]
     lines += _headline()
@@ -2713,6 +2764,10 @@ def stats(limit: int = 12) -> str:
         lines.append(f"Preserved thinking: blocks the API reported as failing the prefix check: {dropped} "
                      f"(must be 0); 400s retried with drop_block: {retried}"
                      + ("   *** CHECK: our bytes broke Claude's thinking" if dropped or retried else ""))
+        refused = sum(a.get("refused", 0) for a in sessions.values())
+        lines.append(f"Rewritten requests the API refused (resent as Claude Code sent them, session "
+                     f"then relayed plain): {refused} (must be 0)"
+                     + ("   *** CHECK: a rewrite produced an invalid request" if refused else ""))
         lines.append("")
     lines.append(f"  {'session':14s} {'reqs':>5s} {'main':>5s} {'cache hit':>9s} "
                  f"{'mean ctx':>9s} {'shrink':>7s} {'err':>4s}")
