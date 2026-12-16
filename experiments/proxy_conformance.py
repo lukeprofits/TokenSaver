@@ -507,6 +507,32 @@ def main() -> int:
               f"machines without the 35B lose most of the saving "
               f"({made and (made['old_tokens'], made['new_tokens'])}, {len(got)}/{len(big)}, "
               f"{ {k: v for k, v in proxy._bg_load('sess-bg5').items() if k not in ('pending', 'applied')} })")
+        # Tools Claude Code added mid-conversation (an MCP server that connected late) stay
+        # in force after a trim; a trim applied before this code keeps its sent bytes.
+        added = {"type": "tool_addition", "tool": {"type": "mcp_tool_reference", "server_name": "jira",
+                                                   "name": "search"}, "cache_control": {"type": "ephemeral"}}
+        tooled = [old_part[0], {"role": "system", "content": [added]}] + old_part[1:]
+        tprep = dict(prepared, cut=len(tooled), prefix_fp=proxy.background.fingerprint(tooled))
+        thist = tooled + keep
+        proxy._bg_save("sess-tools", {"pending": tprep})
+        bg_post(thist, "sess-tools")
+        proxy._LIVE["sess-tools"]["last"] -= 2 * 3600
+        got = bg_post(thist, "sess-tools")
+        carried = {k: v for k, v in added.items() if k != "cache_control"}
+        check("a trim keeps the tools the old part added",
+              len(got) == 2 and got[1] == {"role": "system", "content": [carried]}
+              and "SUMMARY OF OLD WORK" in got[0]["content"][0]["text"],
+              f"Claude loses MCP tools after every break ({[m.get('role') for m in got]})")
+        tmore = thist + [{"role": "assistant", "content": [{"type": "text", "text": "ok"}]},
+                         {"role": "user", "content": [{"type": "text", "text": "next"}]}]
+        again = bg_post(tmore, "sess-tools")
+        check("the carried tools go out byte for byte on the next request",
+              json.dumps(again[:2], sort_keys=True) == json.dumps(got[:2], sort_keys=True),
+              "the cache breaks on every request after the trim")
+        proxy._bg_save("sess-tools-old", {"applied": dict(tprep, tail_end=len(thist))})   # applied by older code
+        got = bg_post(thist, "sess-tools-old")
+        check("a trim applied before this change keeps the bytes it was sent with",
+              len(got) == 1, "every open trimmed session rewrites its cache at the update")
         got = bg_post(hist, "sess-bg3")
         check("a session never seen before never compacts",
               len(got) == len(hist), "an unknown gap may be a warm cache")

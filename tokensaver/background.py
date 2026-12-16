@@ -216,6 +216,38 @@ def undefer(tools, names) -> list | None:
     return out if changed else None
 
 
+TOOL_CHANGES = ("tool_addition", "tool_removal")
+
+
+def _no_cache_control(block: dict) -> dict:
+    """`block` without `cache_control`, on the block or in its tool definition: a carried
+    copy must not add breakpoints (they count toward the request's limit)."""
+    out = {k: v for k, v in block.items() if k != "cache_control"}
+    tool = out.get("tool")
+    if isinstance(tool, dict) and isinstance(tool.get("definition"), dict) \
+            and "cache_control" in tool["definition"]:
+        out["tool"] = dict(tool, definition={k: v for k, v in tool["definition"].items()
+                                             if k != "cache_control"})
+    return out
+
+
+def tool_changes(messages: list) -> list[dict]:
+    """The `tool_addition` / `tool_removal` blocks of these messages' mid-conversation
+    system messages, in order. Claude Code (about 2.1.267+) adds and withdraws tools
+    this way (an MCP server that connects late, a tool that disappears); a trim that
+    summarized them away would take those tools from Claude (seen in a coworker's
+    requests at messages.1, 2026-12-15). Sending an identical definition again changes
+    nothing (docs: mid-conversation system messages), so the copy is exact."""
+    out = []
+    for m in messages:
+        if m.get("role") != "system" or m.get("clear_at") == "next_user_message":
+            continue          # a turn-scoped message was cleared at the next developer turn
+        for x in _items(m):
+            if isinstance(x, dict) and x.get("type") in TOOL_CHANGES:
+                out.append(_no_cache_control(x))
+    return out
+
+
 def _is_turn_start(message: dict) -> bool:
     """A developer's own message: role user and no tool_result. Cutting
     anywhere else would leave a tool_result whose tool_use was summarized
@@ -607,9 +639,12 @@ def _extract(messages: list, cut: int, prune: set[int] | None = None, shrink=Non
         part = "\n\n".join(render(old[i:j], EXTRACT_RESULT_CHARS, 200, keep=keep, full_ids=docs,
                                    drop_routine=True, skip=skip, shrink=shrink, pastes=pk))
         return f"{part}\n\n## Identifiers from the earlier part\n\n{idx[:12_000]}"
+    carried = tool_changes(old)
     result = {"cut": cut, "prefix_fp": fingerprint(old), "text": text, "mode": "extract",
-              "old_tokens": size_tokens(old), "new_tokens": len(text) // CHARS_PER_TOKEN,
-              "made": time.time(), "summary_seconds": 0}
+              "old_tokens": size_tokens(old),
+              "new_tokens": len(text) // CHARS_PER_TOKEN
+              + (size_tokens([{"role": "system", "content": carried}]) if carried else 0),
+              "made": time.time(), "summary_seconds": 0, "carry_tools": True}
     return result, candidate_for
 
 
@@ -662,6 +697,9 @@ def apply(messages: list, prepared: dict) -> list | None:
     first = dict(messages[cut])
     if not _is_turn_start(first):
         return None
+    carried = tool_changes(messages[:cut]) if prepared.get("carry_tools") else []
+    if carried and cut + 1 < len(messages) and messages[cut + 1].get("role") == "user":
+        return None      # no valid place for a system message (user -> system -> user is refused)
     first["content"] = [{"type": "text", "text": prepared["text"]}] + list(_items(first))
     out = [first] + list(messages[cut + 1:])
     # Preserved thinking (Opus 5.5+; docs build-with-claude/preserved-thinking):
@@ -675,6 +713,12 @@ def apply(messages: list, prepared: dict) -> list | None:
     end = prepared.get("tail_end")
     if isinstance(end, int):
         out[:end - cut] = [strip_thinking(m) for m in out[:end - cut]]
+    # The tools the old part added (or withdrew) stay in force: one system message right
+    # after the developer's turn, where the API allows it (followed by Claude's reply,
+    # another system message, or the end). Only trims applied from 2026-12-16 on carry
+    # (`carry_tools`): a trim already applied keeps replaying the bytes it was sent with.
+    if carried:
+        out.insert(1, {"role": "system", "content": carried})
     return out
 
 

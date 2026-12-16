@@ -295,6 +295,26 @@ def count_copy(body: dict) -> dict:
     return out
 
 
+INLINE_TOOLS_BETA = "inline-tools-2026-09-15"
+MCP_CLIENT_BETA = "mcp-client-2026-09-15"
+
+
+def body_betas(body: dict) -> list[str]:
+    """Betas a stored body needs to be counted again: Claude Code sends `tool_addition` /
+    `tool_removal` blocks with their beta in the request header, which the vault does not
+    keep (a coworker's benchmark, 2026-12-15: "`tool_addition` blocks require anthropic-beta:
+    inline-tools-2026-09-15")."""
+    changes = mcp = False
+    for m in body.get("messages") or []:
+        if not isinstance(m, dict) or m.get("role") != "system" or not isinstance(m.get("content"), list):
+            continue
+        for x in m["content"]:
+            if isinstance(x, dict) and x.get("type") in ("tool_addition", "tool_removal"):
+                changes = True
+                mcp = mcp or str((x.get("tool") or {}).get("type", "")).startswith("mcp_")
+    return ([INLINE_TOOLS_BETA] if changes else []) + ([MCP_CLIENT_BETA] if mcp else [])
+
+
 def measure_thinking(body: dict, count) -> dict:
     """One measurement on a count_tokens body (from `payload`, thinking kept).
     `count(body, beta) -> (tokens | None, why)`. Returns {"factor": float | None,

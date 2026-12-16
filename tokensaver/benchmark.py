@@ -646,7 +646,11 @@ def _sent_requests(per_model: int = 4) -> dict[str, list[tuple[dict, int]]]:
 def _measure_sent(body: dict, sig: int, count: Counter) -> tuple[float | None, str]:
     """(tokens per signature char, "") on one exact sent request, or (None, why):
     the same measurement the proxy makes continuously (`audit.measure_thinking`)."""
-    got = audit.measure_thinking(body, count.count_body)
+    extra = ",".join(audit.body_betas(body))     # the vault keeps the body, not its headers
+
+    def counted(b, beta):
+        return count.count_body(b, ",".join(x for x in (beta, extra) if x))
+    got = audit.measure_thinking(body, counted)
     return got["factor"], got["why"]
 
 
@@ -845,6 +849,10 @@ def _parts(messages: list) -> dict[str, int]:
                 c = b.get("content")
                 add("tool output", len(c) if isinstance(c, str)
                     else sum(len(x.get("text") or "") for x in c or [] if isinstance(x, dict)))
+            elif t in ("image", "document"):
+                add("images and files", len(json.dumps(b, ensure_ascii=False)))
+            elif t in ("tool_addition", "tool_removal"):
+                add("tool changes (kept)", len(json.dumps(b, ensure_ascii=False)))
             else:
                 add("other", len(json.dumps(b, ensure_ascii=False)))
     return out

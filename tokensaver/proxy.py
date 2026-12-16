@@ -704,7 +704,9 @@ def _commit(session: str, st: dict, pending: dict, messages: list, alias_choice:
     """Make `pending` the applied compaction from this request on. Caller holds _STATE_LOCK."""
     # The kept tail's thinking up to here is stripped (see background.apply);
     # later thinking is bound to the new prefix.
-    st["applied"], st["pending"] = dict(pending, tail_end=len(messages)), None
+    # A trim applied from now on keeps the tools the old part added (background.tool_changes),
+    # also for one prepared by older code; a trim applied before keeps its sent bytes.
+    st["applied"], st["pending"] = dict(pending, tail_end=len(messages), carry_tools=True), None
     # A free point: the alias choice measured for this compaction (or none)
     # takes effect with it, and is frozen until the next.
     st["aliases"] = dict(alias_choice or {"mode": "off", "why": "no measurement"}, since="compaction")
@@ -806,7 +808,7 @@ def _bg(messages: list, session: str | None, skeleton: dict | None = None,
                     ok, why = False, "estimated saving under the 20% margin (no real count)"
                 if not ok:
                     info["bg_skipped"] = why
-                applied_now = ok and background.apply(messages, pending) is not None
+                applied_now = ok and background.apply(messages, dict(pending, carry_tools=True)) is not None
                 if applied_now:
                     _commit(session, st, pending, messages, None)
                     info["bg_applied"] = True
@@ -1823,7 +1825,7 @@ def _decide(session: str, request: dict, original: list, cold: bool, headers: di
     """{"apply": bool, "info": {...}}; commits the compaction when it applies."""
     st = _bg_load(session)
     pending = st.get("pending") or {}
-    compacted = background.apply(original, dict(pending, tail_end=len(original)))
+    compacted = background.apply(original, dict(pending, tail_end=len(original), carry_tools=True))
     if compacted is None:
         return {"apply": False, "info": {"bg_skipped": "history changed since the compaction was made"}}
     exclude = _exclude({"passes_off": list(pass_verdicts()), "model": request.get("model")})
