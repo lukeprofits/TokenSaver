@@ -195,13 +195,16 @@ class MachineStateTest(unittest.TestCase):
         self.assertNotIn("http", blob, "no URLs in a shared file")
 
     def test_running_proxy_line(self):
-        st = {"proxy": {"code": "a", "code_on_disk": "b", "audit": {"on": False, "disabled": "401 from count_tokens"},
+        st = {"proxy": {"code": "a", "code_on_disk": "b", "audit": {"on": True, "disabled": "count_tokens returned 401"},
                         "fallback": False},
               "bill": {"last_7_days": {"real": 90.0, "plain": 100.0, "requests": 600},
                        "all": {"real": 0, "plain": 0, "requests": 600}}}
         lines = benchmark.machine_line(st)
-        self.assertEqual(lines[0], " TokenSaver here: proxy code a (older than the code on disk: restart), "
-                                   "audit off (401 from count_tokens), fallback off")
+        # An older proxy's permanent switch-off is said plainly, with what to do (2026-12-15 it read
+        # "audit on (count_tokens returned 401)", which looked fine).
+        self.assertEqual(lines[0], " TokenSaver here: proxy code a (older than the code on disk: restart); "
+                                   "live measurement (audit): OFF until the proxy restarts (count_tokens "
+                                   "returned 401): `tokensaver restart`; safety pause off")
         self.assertEqual(lines[1], "   live bill: last 7 days $90.00 vs $100.00 plain (10.0% saved, 600 requests)")
 
     def test_cost_by_model(self):

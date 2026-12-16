@@ -792,9 +792,13 @@ def _bg(messages: list, session: str | None, skeleton: dict | None = None,
             # Cold: the cache is being rebuilt anyway, so a smaller history is
             # strictly cheaper. Warm: only if it repays before the next free
             # point is likely (measured on this user's breaks; see _payback).
-            if headers and audit.enabled() and not decided:
-                # Real counts decide (`_decide`, on this request's own auth,
-                # in `_rewrite`); nothing is committed here.
+            # Real counts decide (`_decide`, on this request's own auth, in `_rewrite`;
+            # nothing is committed here) whenever the user allows counting (`audit on`).
+            # Not tied to the audit worker's health: its copy of an older login may have
+            # been refused, while this request's just worked (2026-12-08: one audit 401
+            # sent a week of trims to the estimate below). `_decide` falls back to the
+            # estimate itself if its counts fail.
+            if headers and config.get("audit") == "on" and not decided:
                 info["bg_decide"] = {"cold": cold}
             else:
                 ok, why = (True, "cache expired") if cold else _warm_ok(pending)
@@ -802,9 +806,17 @@ def _bg(messages: list, session: str | None, skeleton: dict | None = None,
                     ok, why = False, "estimated saving under the 20% margin (no real count)"
                 if not ok:
                     info["bg_skipped"] = why
-                if ok and background.apply(messages, pending) is not None:
+                applied_now = ok and background.apply(messages, pending) is not None
+                if applied_now:
                     _commit(session, st, pending, messages, None)
                     info["bg_applied"] = True
+                try:       # every decision on the record, not only counted ones
+                    vault.record("bg_decision", tool="proxy", session_id=session, index=False,
+                                 summary=f"compaction {'applied' if applied_now else 'skipped'}: {why}",
+                                 meta={"basis": "estimate", "cold": cold, "cut": pending.get("cut"),
+                                       "bg_applied": applied_now, "bg_why": why})
+                except Exception:
+                    pass
         applied = st.get("applied")
         if not applied:
             return messages, info
@@ -1861,7 +1873,8 @@ def _decide(session: str, request: dict, original: list, cold: bool, headers: di
     try:
         vault.record("bg_decision", tool="proxy", session_id=session, index=False,
                      summary=f"compaction {'applied' if ok else 'skipped'}: {why}",
-                     meta=dict(info, cold=cold, cut=pending.get("cut")))
+                     meta=dict(info, cold=cold, cut=pending.get("cut"),
+                               basis="counted" if "now" in n and "off" in n else "estimate"))
     except Exception:
         pass
     return {"apply": ok, "info": info}

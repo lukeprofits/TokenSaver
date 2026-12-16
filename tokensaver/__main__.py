@@ -80,6 +80,11 @@ def _toggle(cmd: str) -> int:
                 print(paused)
         except Exception:
             pass
+        if h:
+            from . import audit
+            a = h.get("audit") or {}
+            if a.get("on") and (a.get("paused") or a.get("disabled")):
+                print(f"live measurement (audit): {audit.describe(a)}")
         try:
             from . import localai
             print(f"local AI: {localai.describe()}")

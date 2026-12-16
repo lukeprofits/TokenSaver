@@ -665,11 +665,22 @@ def main() -> int:
         CT_STATUS[0] = 401
         post(base + "/v1/messages", body, dict(headers, **{"x-claude-code-session-id": "sess-a5"}))
         time.sleep(1.0)
-        check("401 turns the audit off for the process", bool(audit._state["disabled"]),
-              "retrying with credentials the endpoint refuses")
+        n401 = len(ct_calls())
+        post(base + "/v1/messages", body, dict(headers, **{"x-claude-code-session-id": "sess-a5b"}))
+        time.sleep(1.0)
+        check("a 401 skips that login without turning the audit off",
+              not audit._state["disabled"] and audit.enabled() and len(ct_calls()) == n401,
+              "2026-12-08: one 401 turned live measurement off for a week")
+        CT_STATUS[0] = 200
+        fresh = dict(headers, **{"x-claude-code-session-id": "sess-a6", "authorization": "Bearer REFRESHED"})
+        post(base + "/v1/messages", body, fresh)
+        time.sleep(1.5)
+        check("Claude Code's refreshed login is counted again", len(ct_calls()) > n401,
+              "the audit would stay blind after Claude Code renews its login")
     finally:
         CT_STATUS[0] = 200
-        audit._state.update(disabled=None, pause_until=0.0, backoff=0.0)
+        audit._state.update(disabled=None, pause_until=0.0, backoff=0.0, refused_run=0, pause_why=None)
+        audit._bad_auth.clear()
         proxy.config.unset("audit", "user")
         proxy.REWRITE = ""
 
@@ -1147,6 +1158,7 @@ def main() -> int:
     try:
         from tokensaver import background as bg21
         proxy.audit.enabled = lambda: True
+        proxy.config.set_value("audit", "on")      # the user's consent to count (setup's default)
         old21 = [{"role": "user", "content": [{"type": "text", "text": f"old request {i} " * 40}]} if i % 2 == 0
                  else {"role": "assistant", "content": [{"type": "thinking", "thinking": "", "signature": "s" * 50},
                                                         {"type": "text", "text": f"old answer {i} " * 40}]}
@@ -1167,6 +1179,12 @@ def main() -> int:
         check("cold, counted smaller: applied, with the counts recorded",
               len(got) == 1 and st.get("bg_applied") is True and "now" in (st.get("bg_counts") or {}),
               f"got {len(got)} messages, {st.get('bg_why')}")
+        proxy.audit.enabled = lambda: False           # the audit worker refused or paused
+        got, st = run21("s21a2", by_len, 2 * 3600)
+        proxy.audit.enabled = lambda: True
+        check("the decision still counts while the audit worker is paused",
+              len(got) == 1 and "now" in (st.get("bg_counts") or {}),
+              "2026-12-08: an audit 401 sent a week of trims to the byte estimate")
         big = dict(prep21, text="SUMMARY " * 5000)
         got, st = run21("s21b", by_len, 2 * 3600, big)
         check("cold, counted BIGGER: not applied, though the estimate said smaller",
@@ -1211,6 +1229,7 @@ def main() -> int:
               "the kept thinking would fail the prefix check")
     finally:
         proxy.audit._count, proxy.audit.enabled = saved_count, saved_enabled
+        proxy.config.unset("audit", "user")
         proxy.REWRITE, proxy.BG_COMPACT = "", False
 
     print("\n14. auxiliary requests that carry the main history share its rewrite")

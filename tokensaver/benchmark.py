@@ -360,6 +360,10 @@ class Counter:
         self.gap, self.next_at, self.lock, self.sleep = 1.0 / rate_per_s, 0.0, threading.Lock(), sleep
         self.calls = self.failed = self.rate_limited = self.attempts = self.skipped_busy = 0
         self.busy_until = 0.0
+        # Time spent waiting for Anthropic's rate limit (pacing and backoff), and when that was
+        # last said: one silent session took 55 minutes on 2026-12-15 and looked hung.
+        self.waited_s, self._unsaid_s, self.say = 0.0, 0.0, print
+        self._waiting, self._wait_start = 0, 0.0
         self.errors: dict[str, int] = {}
         self.repairs: dict[str, int] = {}
         self.repaired_sessions = 0
@@ -432,6 +436,37 @@ class Counter:
         with self.lock:
             self.next_at = max(self.next_at, time.time() + min(spacing, left + 1))
 
+    SAY_AFTER_S = 60             # say so once this much waiting has gone unreported
+
+    def _wait(self, seconds: float) -> None:
+        """Sleep for the rate limit, counted, and said now and then so a run never looks hung."""
+        if seconds <= 0:
+            return
+        # Wall-clock time with at least one count waiting (the two counts of a pair run side
+        # by side, so summing each sleep would count the same minute twice).
+        with self.lock:
+            if not self._waiting:
+                self._wait_start = time.time()
+            self._waiting += 1
+        try:
+            self.sleep(seconds)
+        finally:
+            with self.lock:
+                self._waiting -= 1
+                if not self._waiting:
+                    spent = max(time.time() - self._wait_start, 0.0)
+                    self.waited_s += spent
+                    self._unsaid_s += spent
+                say = self._unsaid_s >= self.SAY_AFTER_S
+                if say:
+                    self._unsaid_s = 0.0
+            if say:
+                try:
+                    self.say(f"    still counting: waited {self.waited_s / 60:.0f} min so far for "
+                             f"Anthropic's rate limit (count_tokens); results are unaffected", flush=True)
+                except Exception:
+                    pass
+
     def busy(self) -> bool:
         """Anthropic's rate limit is saturated right now: optional samples are skipped."""
         return time.time() < self.busy_until
@@ -451,7 +486,7 @@ class Counter:
                 wait = max(self.next_at, 0) - time.time()
                 self.next_at = max(self.next_at, time.time()) + self.gap
             if wait > 0:
-                self.sleep(wait)
+                self._wait(wait)
             self.attempts += 1
             req = urllib.request.Request(COUNT_URL, data=json.dumps(body).encode(), headers=headers,
                                          method="POST")
@@ -483,7 +518,7 @@ class Counter:
             backoff *= 1 + random.random() * 0.5               # jitter: not everyone at once
             if time.time() - start + backoff > (budget if budget is not None else RATE_BUDGET_S):
                 return None, err
-            self.sleep(backoff)
+            self._wait(backoff)
 
     def _renew(self, used: dict) -> bool:
         """After a 401: the login read again, if it changed (another thread may have
@@ -891,9 +926,11 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
         return max(sorted(floor_samples)[len(floor_samples) // 2], 0)
 
     short: list[dict] = []          # shorter breaks priced as if trimmed (never applied)
+    short_skipped = 0               # ... not priced because the rate limit was busy
 
-    def price_trim(k, r, hist, applied):
-        """(cand, s_now, s_new, reps) for a trim at request k, or (None, why not)."""
+    def price_trim(k, r, hist, applied, patient=True):
+        """(cand, s_now, s_new, reps) for a trim at request k, or (None, why not). `patient`:
+        the counts may wait out a rate limit (a decision); a diagnostic one does not."""
         if not bg.worth_compacting(hist):
             return None, "too little old history"
         cand = bg.build(hist, pastes=pastes)
@@ -904,7 +941,10 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
         cand = dict(cand, tail_end=len(hist))
         now = passes.rewrite_messages(bg.apply(hist, applied) if applied else hist, aliases="off", exclude=exclude)
         new = passes.rewrite_messages(bg.apply(hist, cand), aliases="off", exclude=exclude)
-        n_now, n_new = _pair(lambda m: count(model, m), now, new, patient=True)
+        # The lambda must take `patient` itself: `_pair` passes it only to functions that do,
+        # so before 2026-12-16 every trim decision silently had the sample budget (60 s).
+        n_now, n_new = _pair(lambda m, patient=False: count(model, m, patient=patient), now, new,
+                             patient=patient)
         if not (n_now and n_new):
             return None, "count failed"
         n_now += round(factor * bg._signature_chars(now))
@@ -944,7 +984,14 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
             elif k and SHORT_BREAK_S < gap <= after_s:
                 # A shorter break, priced as if trimmed but never applied: does the minimum break
                 # leave money behind (mostly where a 5-minute cache has already expired)?
-                shadow, _ = price_trim(k, r, hist, applied)
+                # Diagnostic only (never applied), so it waits like a sample, not a decision, and
+                # is skipped while Anthropic's limit is busy (measured 2026-12-15: ~500 such
+                # counts, outside the estimate, on a run that waited ~50 min on one session).
+                if getattr(count, "busy", lambda: False)():
+                    short_skipped += 1
+                    shadow = None
+                else:
+                    shadow, _ = price_trim(k, r, hist, applied, patient=False)
                 if shadow is not None:
                     short.append({"k": k, "cold": expired(k, gap, ours_ttls), "s_now": shadow[1],
                                   "s_new": shadow[2], "reps": shadow[3],
@@ -1125,7 +1172,7 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
                        **({"parts": r["parts"], "kept_chars": r["kept"]} if r["applied"] else {}),
                        **({"lost": r["lost"]} if "lost" in r else {})}
                       for r in trims],
-            "no_trim": no_trim, "short_trims": short_out,
+            "no_trim": no_trim, "short_trims": short_out, "short_skipped": short_skipped,
             "transcript_duplicates": tinfo.get("duplicates", 0),
             "plain_tokens": sum(plain), "ours_tokens": sum(ours),
             "plain_cost": round(price(plain, set()), 4),
@@ -1455,7 +1502,7 @@ def machine_state() -> dict:
         return {"ok": h.get("ok"), "rewrite": h.get("rewrite"), "bg_compact": h.get("bg_compact"),
                 "fallback": h.get("fallback"), "version": h.get("version"), "code": h.get("code"),
                 "code_on_disk": proxy.code_id(), "started": h.get("started"),
-                "audit": {k: a.get(k) for k in ("on", "disabled", "dropped", "calls_today")},
+                "audit": {k: a.get(k) for k in ("on", "disabled", "paused", "dropped", "calls_today")},
                 "thinking_rate": {m: (r or {}).get("value") for m, r in (h.get("thinking_rate") or {}).items()}}
 
     def bills():
@@ -1487,8 +1534,8 @@ def machine_line(st: dict) -> list[str]:
         a = p.get("audit") or {}
         head = (f" TokenSaver here: proxy code {p.get('code')}"
                 + ("" if p.get("code") == p.get("code_on_disk") else " (older than the code on disk: restart)")
-                + f", audit {'on' if a.get('on') else 'off'}" + (f" ({a['disabled']})" if a.get("disabled") else "")
-                + f", fallback {'ON' if p.get('fallback') else 'off'}")
+                + f"; live measurement (audit): {audit.describe(a)}"
+                + f"; safety pause {'ON' if p.get('fallback') else 'off'}")
     out = [head]
     b = st.get("bill")
     if isinstance(b, dict) and isinstance(b.get("last_7_days"), dict):
@@ -1571,7 +1618,8 @@ def trims_lines(rows: list[dict], payback: float, after_min: float = 15) -> list
         for k, v in (r.get("no_trim") or {}).items():
             no_trim[k] = no_trim.get(k, 0) + v
     short = [t for r in rows for t in r.get("short_trims") or []]
-    if not trims and not no_trim and not short:
+    skipped_short = sum(r.get("short_skipped") or 0 for r in rows)
+    if not trims and not no_trim and not short and not skipped_short:
         return []
     applied = [t for t in trims if t["applied"]]
     warm = [t for t in trims if not t["cold"] and t["s_new"] < t["s_now"]]
@@ -1603,12 +1651,14 @@ def trims_lines(rows: list[dict], payback: float, after_min: float = 15) -> list
         out.append(" trimmed part (applied trims): " + ", ".join(
             f"{k} {100 * v / whole:.0f}%" for k, v in sorted(parts.items(), key=lambda kv: -kv[1]))
             + f"; the trim keeps {100 * kept / whole:.0f}% of its characters")
-    if short:
+    if short or skipped_short:
         cold = [t for t in short if t["cold"]]
         warm_ok = [t for t in short if not t["cold"] and t["reps"] <= payback]
         out.append(f" trims at shorter breaks ({SHORT_BREAK_S // 60}-{after_min:g} min, priced, not applied; "
                    f"estimate): on an expired cache {_usd(sum(t['value'] for t in cold))} ({len(cold)} breaks), "
-                   f"on a warm one that pays back {_usd(sum(t['value'] for t in warm_ok))} ({len(warm_ok)})")
+                   f"on a warm one that pays back {_usd(sum(t['value'] for t in warm_ok))} ({len(warm_ok)})"
+                   + (f"; {skipped_short} more not priced while Anthropic's rate limit was busy"
+                      if skipped_short else ""))
     return out
 
 
@@ -1672,6 +1722,22 @@ SECONDS_PER_BREAK = {"deep": 650, "fast": 220}
 FULL_MIN_CONTEXT = 60_000      # a break below this rarely has old history worth compacting
 
 
+def estimate_calls(data, step: int, after_s: float) -> int:
+    """count_tokens calls a run will make, before rate limits: a pair on every `step`-th
+    request, plus a pair per break longer than `after_s` (the trim decision) and per break of
+    SHORT_BREAK_S to `after_s` (priced for the shorter-breaks line). An upper bound for the
+    breaks: one with too little old history is not counted. Measured 2026-12-15: the
+    samples-only estimate said 2,622 for a run that made 3,334 (318 decisions, ~500 short)."""
+    n_req = sum(len(d.requests) for d in data)
+    breaks = 0
+    for d in data:
+        reqs = d.requests
+        for k in range(1, len(reqs)):
+            gap = sim._ts(reqs[k].timestamp) - sim._ts(reqs[k - 1].timestamp)
+            breaks += gap > SHORT_BREAK_S
+    return n_req * 2 // step + 2 * breaks + 50
+
+
 def full_estimate(data, after_s: float, tier: str) -> tuple[int, float]:
     """(breaks that may get a compaction, seconds of local AI) for `--benchmark full`:
     an upper bound, since only breaks whose compaction pays are pruned."""
@@ -1708,7 +1774,7 @@ def run(step: int = 8, since: str | None = None, yes: bool = False, out: Path | 
             print("Run `tokensaver --benchmark` (fast) instead: it covers everything except local AI.")
             return 2
         step = 1
-    calls = n_req * 2 // step + 50
+    calls = estimate_calls(data, step, after_s)
     print(f"TokenSaver benchmark {__version__} ({mode}): {len(data)} Claude Code sessions, "
           f"{n_req:,} requests on this machine.")
     print("It replays each one through today's TokenSaver and compares with what you actually sent.")
@@ -1717,8 +1783,10 @@ def run(step: int = 8, since: str | None = None, yes: bool = False, out: Path | 
         print(f"{n_ts} of them already went through TokenSaver: their plain Claude Code size is rebuilt from "
               "the original messages, and what you paid is shown as a measured saving.")
     print(f"About {calls:,} token counts (Anthropic's count_tokens endpoint: free, no messages are created),")
-    print(f"roughly {max(1, calls // 250)}-{max(2, calls // 120)} minutes. They send your sessions' messages to Anthropic,")
-    print("which processed them originally. The result file holds numbers only.")
+    print(f"roughly {max(1, calls // 250)}-{max(2, calls // 120)} minutes, longer when Anthropic's rate limit is "
+          f"busy (it says so while it waits).")
+    print("They send your sessions' messages to Anthropic, which processed them originally. "
+          "The result file holds numbers only.")
     if mode == "full":
         breaks, secs = full_estimate(data, after_s, tier)
         print(f"Full mode also runs local AI ({tier} tier) on each break that gets a compaction: up to "
@@ -1787,6 +1855,7 @@ def run(step: int = 8, since: str | None = None, yes: bool = False, out: Path | 
         bg.MODEL.set(d.session.primary_model)
         t = time.time()
         repaired_before = sum(count.repairs.values())
+        calls0, waited0 = count.calls, getattr(count, "waited_s", 0.0)
         try:
             r = replay(d, count, step, after_s, payback, f, prune=pruner, keepalive_ends=ka_ends,
                        main_ttl=main_ttl)
@@ -1794,6 +1863,10 @@ def run(step: int = 8, since: str | None = None, yes: bool = False, out: Path | 
             r = {"skipped": f"{type(exc).__name__}"}
         if sum(count.repairs.values()) > repaired_before:
             count.repaired_sessions += 1
+        # Where the time went: wall-clock seconds, calls made, and time spent waiting for the
+        # rate limit (wall clock too, within `seconds`).
+        r.update(seconds=round(time.time() - t, 1), calls=count.calls - calls0,
+                 waited_s=round(getattr(count, "waited_s", 0.0) - waited0, 1))
         r["session"] = hashlib.sha256(d.stem.encode()).hexdigest()[:8]     # not the real id
         r["factor_source"] = fa["source"]
         rows.append(r)
@@ -1856,7 +1929,10 @@ def run(step: int = 8, since: str | None = None, yes: bool = False, out: Path | 
               # no same-quote nesting inside f-strings: Python before 3.12 (macOS's own 3.9) rejects it
               " thinking: " + ", ".join(f"{_version(m)} {fa['value']:.3f} ({fa['source']})"
                                         for m, fa in factors.items()),
-              f" took {time.time() - t0:.0f}s"]
+              f" took {(time.time() - t0) / 60:.0f} min"
+              + (f", of which counts waited about {getattr(count, 'waited_s', 0.0) / 60:.0f} min for "
+                 f"Anthropic's rate limit (results are unaffected)"
+                 if getattr(count, "waited_s", 0.0) >= 120 else "")]
     lines += factor_sensitivity(ok)
     lines += reliability(ok, count)
     lines += rate_limit_warning(count)
@@ -1872,6 +1948,8 @@ def run(step: int = 8, since: str | None = None, yes: bool = False, out: Path | 
                   for s, v in with_pastes.items()}},
               "counts": {"calls": count.calls, "failed": count.failed, "rate_limited": count.rate_limited,
                          "login_renewed": count.refreshed,
+                         "waited_s": round(getattr(count, "waited_s", 0.0), 1),
+                         "skipped_busy": count.skipped_busy,
                          "attempts": count.attempts, "repairs": count.repairs,
                          "repaired_sessions": count.repaired_sessions,
                          "escalated": {str(k): v for k, v in sorted(count.escalated.items())},

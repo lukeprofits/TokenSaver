@@ -41,12 +41,15 @@ class ReasonTest(unittest.TestCase):
     def test_400_reason_recorded(self):
         audit._state.update(disabled=None, last_error="messages.3.content.0.type: Expected `thinking`")
         audit._on_error(400, {}, {"session": "s"})
-        self.assertIn("Expected `thinking`", audit._state["disabled"])
+        self.assertIn("Expected `thinking`", audit.paused()["why"])
+        self.assertIsNone(audit._state["disabled"], "a 400 pauses, never turns the audit off")
 
-    def test_auth_error_unchanged(self):
-        audit._state.update(disabled=None, last_error="whatever")
-        audit._on_error(401, {}, {"session": "s"})
-        self.assertEqual(audit._state["disabled"], "count_tokens returned 401")
+    def test_one_401_skips_that_login_only(self):
+        audit._state.update(disabled=None, last_error="whatever", refused_run=0)
+        audit._bad_auth.clear()
+        audit._on_error(401, {}, {"session": "s", "headers": {"authorization": "Bearer a"}})
+        self.assertIsNone(audit._state["disabled"])
+        self.assertEqual(audit.paused(), {}, "one 401 only skips that login")
 
 
 class TrailingThinkingTest(unittest.TestCase):

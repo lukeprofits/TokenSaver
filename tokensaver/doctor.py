@@ -214,7 +214,7 @@ def render(sessions: list[Session], cwd: Path | None = None) -> str:
 
 def _proxy_lines() -> list[str]:
     """Is the proxy running, current, rewriting, and is the vault bounded?"""
-    from . import background, config, proxy, routing, service, vault
+    from . import audit, background, config, proxy, routing, service, vault
     L = ["", "  proxy:"]
     from . import names
     if vault.VAULT_DIR == names.HOME_OLD:
@@ -229,8 +229,7 @@ def _proxy_lines() -> list[str]:
         stale = "  <-- RESTART: code on disk changed" if h.get("code") != proxy.code_id() else ""
         L.append(f"    running pid {h.get('pid')}, rewrite={h.get('rewrite')}, bg_compact={h.get('bg_compact')}, "
                  f"audit={'on' if (h.get('audit') or {}).get('on') else 'off'}{stale}")
-        if (h.get("audit") or {}).get("disabled"):
-            L.append(f"    audit disabled: {h['audit']['disabled']}")
+        L.append(f"    live measurement (audit): {audit.describe(h.get('audit'))}")
         for m, r in sorted((h.get("thinking_rate") or {}).items()):
             L.append(f"    thinking rate, {m.replace('claude-', '')}: {r['value']:.3f} tokens per signature char "
                      f"({r['why']})")

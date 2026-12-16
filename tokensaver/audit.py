@@ -82,7 +82,7 @@ def enabled() -> bool:
 
 
 def status() -> dict:
-    return {"on": config.get("audit") == "on", "disabled": _state["disabled"],
+    return {"on": config.get("audit") == "on", "disabled": _state["disabled"], "paused": paused(),
             "dropped": _state["dropped"], "calls_today": _state["calls_today"],
             "limit": _state["limit"], "remaining": _state["remaining"]}
 
@@ -450,8 +450,8 @@ def _worker() -> None:
             if _state["disabled"]:
                 continue
             now = time.time()
-            if now - job["t"] > JOB_MAX_AGE_S:
-                _state["dropped"] += 1
+            if now - job["t"] > JOB_MAX_AGE_S or _stale_auth(job):
+                _state["dropped"] += 1     # too old, or a login count_tokens refused
                 continue
             if _state["day"] != _day():
                 _state.update(day=_day(), calls_today=0)
@@ -505,7 +505,7 @@ def _run(job: dict) -> None:
             _on_error(code, rh, job)
             return
         counts.append(n)
-    _state["backoff"] = 0.0
+    _state.update(backoff=0.0, refused_run=0, pause_why=None)
     u = job.get("usage") or {}
     real = sum(int(u.get(k) or 0) for k in ("input_tokens", "cache_read_input_tokens",
                                             "cache_creation_input_tokens"))
@@ -578,21 +578,82 @@ def _run(job: dict) -> None:
         pass
 
 
+def _auth_key(headers: dict) -> str:
+    """A short hash of the job's credential, to recognise a refused one again. Memory only,
+    never written anywhere."""
+    import hashlib
+    h = {k.lower(): v for k, v in (headers or {}).items()}
+    cred = str(h.get("authorization") or h.get("x-api-key") or "")
+    return hashlib.sha256(cred.encode()).hexdigest()[:16]
+
+
+def _stale_auth(job: dict) -> bool:
+    return _auth_key(job.get("headers") or {}) in _bad_auth
+
+
+# Nothing here turns the audit off: a user who never looks at the stats would lose the live
+# measurement for good (2026-12-08: one 401 switched it off for a week, until a restart). A 401
+# is usually a login Claude Code has since refreshed: a queued job can hold its copy of the
+# headers for up to JOB_MAX_AGE_S. So that credential's jobs are dropped and the next job, with
+# Claude Code's new login, counts. Repeated refusals pause the audit, and every pause ends.
+AUTH_REFUSED_RUN = 3                    # 401s on different credentials in a row: pause
+BACKOFF_REFUSED = (3600, 24 * 3600)      # 400 / 403: our body, or no permission to count
+_bad_auth: set[str] = set()
+
+
 def _on_error(code: int, headers: dict, job: dict) -> None:
     why = f"count_tokens returned {code or 'no response'}"
     if code == 400 and _state.get("last_error"):
         why += f" ({_state['last_error']})"     # the API's reason: field names and indexes, no content
-    if code in (400, 401, 403):
-        _state["disabled"] = why
+    now = time.time()
+    if code == 401:
+        key = _auth_key(job.get("headers") or {})
+        if key not in _bad_auth:
+            _state["refused_run"] = _state.get("refused_run", 0) + 1
+            if len(_bad_auth) >= 20:
+                _bad_auth.clear()
+            _bad_auth.add(key)
+        if _state["refused_run"] < AUTH_REFUSED_RUN:
+            vault.record("token_audit_error", tool="proxy", session_id=job["session"], index=False,
+                         summary=why + "; that login is skipped, the next one counts",
+                         meta={"status": code, "paused": False})
+            return
+        lo, hi = BACKOFF
+    elif code in (400, 403):
+        lo, hi = BACKOFF_REFUSED
     else:
-        retry = 0.0
-        try:
-            retry = float({k.lower(): v for k, v in headers.items()}.get("retry-after") or 0)
-        except ValueError:
-            pass
-        _state["backoff"] = min(max(_state["backoff"] * 2, BACKOFF[0]), BACKOFF[1])
-        _state["pause_until"] = time.time() + max(retry, _state["backoff"])
-    vault.record("token_audit_error", tool="proxy", session_id=job["session"],
-                 summary=why + ("; audit off for this process" if _state["disabled"] else
-                                f"; pausing {(_state['pause_until'] - time.time()) / 60:.0f} min"),
-                 meta={"status": code, "disabled": bool(_state["disabled"])}, index=False)
+        lo, hi = BACKOFF
+    retry = 0.0
+    try:
+        retry = float({k.lower(): v for k, v in headers.items()}.get("retry-after") or 0)
+    except ValueError:
+        pass
+    _state["backoff"] = min(max(_state["backoff"] * 2, lo), hi)
+    _state["pause_until"] = now + max(retry, _state["backoff"])
+    _state["pause_why"] = why
+    vault.record("token_audit_error", tool="proxy", session_id=job["session"], index=False,
+                 summary=why + f"; pausing {(_state['pause_until'] - now) / 60:.0f} min",
+                 meta={"status": code, "paused": True, "until": _state["pause_until"]})
+
+
+def describe(st: dict | None) -> str:
+    """The audit's state in words, from `status()` (here or from the proxy's health)."""
+    st = st or {}
+    if not st.get("on"):
+        return "off (your setting: `tokensaver config set audit on` to measure)"
+    p = st.get("paused") or {}
+    if p.get("until"):
+        left = max(0.0, float(p["until"]) - time.time())
+        when = "within a minute" if left < 60 else (f"in {left / 60:.0f} min" if left < 5400
+                                                     else f"in {left / 3600:.0f} h")
+        return f"paused ({p.get('why')}); measuring again {when}"
+    if st.get("disabled"):                  # a proxy from before 2026-12-16
+        return f"OFF until the proxy restarts ({st['disabled']}): `tokensaver restart`"
+    return "on"
+
+
+def paused() -> dict:
+    """{"until", "why"} while the audit waits out a refusal or a limit, else {}."""
+    if _state["pause_until"] > time.time() and _state.get("pause_why"):
+        return {"until": _state["pause_until"], "why": _state["pause_why"]}
+    return {}
