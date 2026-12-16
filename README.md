@@ -112,8 +112,15 @@ tokensaver uninstall     # remove it completely
   else. If your company already sends Claude through its own gateway,
   TokenSaver works with it or stays out of the way.
 - If Anthropic ever refuses a request TokenSaver changed, it sends the request
-  again exactly as Claude Code wrote it, and that session goes back to plain
-  Claude. Claude Code never sees the error.
+  again exactly as Claude Code wrote it, so your turn still works, and that
+  session goes back to plain Claude. That session loses Claude's earlier
+  reasoning (it was tied to TokenSaver's version of the conversation) and
+  rewrites its cache once. This has never happened; it's a safety net.
+- If something goes wrong in two sessions in a day, TokenSaver pauses itself
+  everywhere and the status line shows a red `⚡ paused`. It resumes by itself
+  after a day (longer if it keeps happening, a week at most) or as soon as you
+  update. `tokensaver status` says why, and `tokensaver proxy --reset-fallback`
+  resumes it at once. It is never off for good without telling you.
 - `tokensaver uninstall` removes everything and puts back anything it
   replaced.
 
@@ -177,13 +184,14 @@ still on disk and commands can be run again, so Claude re-reads what it needs.
 If Claude starts re-reading files or re-running commands more often after
 trimming, TokenSaver turns the break-time trimming off and tells you.
 
-Since Claude Code 2.1.334 (December 2026), Claude Code itself summarizes a
-conversation once it reaches about 367K tokens on 1M-context models, where
-before it waited until about 967K. So sessions no longer grow as big, and
-break-time trims save less than they did on older histories.
-`tokensaver --benchmark` shows how much of your result came from requests past
-that size. TokenSaver doesn't change this setting (`/autocompact` in Claude
-Code does). Whether its trims also delay Claude Code's summary hasn't been
+From Claude Code 2.1.334 (December 2026, rolling out), Claude Code's default
+is to summarize a conversation at about 367K tokens on 1M-context models,
+where before it waited until about 967K. A one-time prompt lets you keep 1M,
+and `/autocompact` changes it any time. With the new default, sessions no
+longer grow as big, so break-time trims save less than they did on older
+histories. `tokensaver --benchmark` shows how much of your result came from
+requests past the size your own setting compacts at. TokenSaver doesn't change
+this setting. Whether its trims also delay Claude Code's summary hasn't been
 measured yet.
 
 ## Local AI on powerful computers

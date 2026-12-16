@@ -52,6 +52,69 @@ def env_of(path: Path) -> dict:
     return env if isinstance(env, dict) else {}
 
 
+# Claude Code compacts this far below its auto-compact window (docs, model-config: a 400K
+# window compacts at about 367K, the full 1M at about 967K).
+COMPACT_BELOW_WINDOW = 33_000
+
+
+def parse_window(value) -> int | None:
+    """`400000`, `"400k"`, `"1M"` -> tokens; None for anything else."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return int(value) if value > 0 else None
+    if not isinstance(value, str):
+        return None
+    s = value.strip().lower().replace("_", "").replace(",", "")
+    mult = 1_000_000 if s.endswith("m") else 1_000 if s.endswith("k") else 1
+    try:
+        n = float(s[:-1] if mult > 1 else s) * mult
+    except ValueError:
+        return None
+    return int(n) if n > 0 else None
+
+
+def auto_compact_window(model: str | None = None) -> tuple[int | None, str]:
+    """Claude Code's auto-compact window for `model` and where it came from; (None, "auto")
+    when nothing is set (Claude Code's own per-model choice). Read like
+    `keepalive.idle_compact_at`: the user's and managed settings with their `env` blocks
+    (managed last, so it wins), and this process's environment first of all. A project's own
+    settings and the shell Claude Code was started from are not visible here.
+
+    Precedence, highest first: the environment variable (this process, then a settings `env`
+    block), the model's own window (`modelSettings`, which `/autocompact` writes), then the
+    global `autoCompactWindow`. Within each, managed settings beat the user's."""
+    tiers: dict[str, tuple[int, str]] = {}
+    for path in [SETTINGS] + managed_paths():            # later files overwrite: managed wins
+        data = read_json(path) or {}
+        env = data.get("env") if isinstance(data.get("env"), dict) else {}
+        per = data.get("modelSettings") if isinstance(data.get("modelSettings"), dict) else {}
+        own = per.get(model) if model and isinstance(per.get(model), dict) else {}
+        for tier, value, where in (
+                ("env", parse_window(env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW")),
+                 f"CLAUDE_CODE_AUTO_COMPACT_WINDOW in {path.name}"),
+                ("model", parse_window(own.get("autoCompactWindow")), f"{model} in {path.name}"),
+                ("global", parse_window(data.get("autoCompactWindow")), f"autoCompactWindow in {path.name}")):
+            if value:
+                tiers[tier] = (value, where)
+    process = parse_window(os.environ.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"))
+    if process:
+        tiers["env"] = (process, "CLAUDE_CODE_AUTO_COMPACT_WINDOW")
+    for tier in ("env", "model", "global"):
+        if tier in tiers:
+            return tiers[tier]
+    return None, "auto"
+
+
+def compacts_at(model: str | None = None, auto: int = 367_000) -> tuple[int, str]:
+    """The context size Claude Code compacts at for `model`: the window less
+    COMPACT_BELOW_WINDOW, or `auto` (Claude Code 2.1.334's 'auto' on 1M models) if unset."""
+    window, source = auto_compact_window(model)
+    if window is None:
+        return auto, "Claude Code's auto setting"
+    return max(window - COMPACT_BELOW_WINDOW, 1), f"your setting {window:,} ({source})"
+
+
 def _original_copy(target: Path) -> Path:
     from . import vault
     key = hashlib.sha256(str(target).encode()).hexdigest()[:12]

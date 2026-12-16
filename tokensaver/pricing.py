@@ -90,9 +90,12 @@ def _family(model_id: str) -> str | None:
 
 
 def _priciest_in_family(fam: str) -> tuple[str, Price]:
-    """Most expensive verified row in a family, by input price then output."""
+    """Most expensive verified row in a family: input, then output, then the 1-hour cache
+    write, then the cache read. Reads are most of a bill, so a tie on input and output must not
+    fall to the row with the cheap read (an unknown Fable once priced at Fable 5.1's $0.25
+    reads instead of Fable 5's $1.00)."""
     rows = [(mid, p) for mid, p in PRICES.items() if _family(mid) == fam]
-    return max(rows, key=lambda kv: (kv[1].inp, kv[1].out))
+    return max(rows, key=lambda kv: (kv[1].inp, kv[1].out, kv[1].write_1h, kv[1].read))
 
 
 def resolve(model: str) -> Resolution:

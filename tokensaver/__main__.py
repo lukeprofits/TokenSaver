@@ -74,6 +74,13 @@ def _toggle(cmd: str) -> int:
             state = "off (not set up: `tokensaver setup`)"
         print(f"TokenSaver is {state}; proxy {'answering' if h else 'not answering'}")
         try:
+            from . import proxy as _proxy
+            paused = _proxy.pause_line()
+            if paused:
+                print(paused)
+        except Exception:
+            pass
+        try:
             from . import localai
             print(f"local AI: {localai.describe()}")
         except Exception:
@@ -249,6 +256,15 @@ def main(argv: list[str] | None = None) -> int:
         print(HELP)
         return 0
     args = ap.parse_args(argv)
+    # The automatic safety pause, said once to a person at a terminal (never to the service,
+    # the watchdog or a pipe, which would use up the notice unseen). `status` says it anyway.
+    if args.cmd != "status" and sys.stderr.isatty():
+        try:
+            notice = proxy.pause_notice()
+            if notice:
+                print(f"\n*** {notice}\n", file=sys.stderr)
+        except Exception:
+            pass
 
     if args.cmd == "setup":
         from . import setup as st

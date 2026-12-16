@@ -19,6 +19,8 @@ from .transcripts import Session
 from .claude_settings import CONFIG_DIR  # noqa: E402
 # Range accepted by Claude Code's autoCompactWindow setting.
 WINDOW_MIN, WINDOW_MAX = 100_000, 1_000_000
+# The first Claude Code whose 'auto' window is ~400K on 1M-context models (2026-12-01).
+AUTO_400K_VERSION = (2, 1, 334)
 
 
 def _load(path: Path) -> dict:
@@ -89,21 +91,21 @@ def render(sessions: list[Session], cwd: Path | None = None) -> str:
         L.append("  model setting:      <not set> (Claude Code default)")
 
     window = merged.get("autoCompactWindow")
-    env_window = os.environ.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW") or \
-        (merged.get("env") or {}).get("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
-    per_model = {m: s.get("autoCompactWindow") for m, s in (merged.get("modelSettings") or {}).items()
-                 if isinstance(s, dict) and "autoCompactWindow" in s}
-    if env_window:
-        L.append(f"  auto-compaction:    CLAUDE_CODE_AUTO_COMPACT_WINDOW={env_window} (wins over settings)")
-    if per_model:
-        L.append("  per-model window:   " + ", ".join(f"{m} {v}" for m, v in sorted(per_model.items())))
+    from . import claude_settings as cs
+    found, source = cs.auto_compact_window(model if isinstance(model, str) else None)
+    if found is not None and source != f"autoCompactWindow in {cs.SETTINGS.name}":
+        L.append(f"  auto-compaction:    window {found:,} from {source} (wins over autoCompactWindow)")
     if window is None:
         from .cachettl import claude_version
         version = claude_version()
         shown = ".".join(map(str, version)) if version else "unknown"
-        L.append(f"  autoCompactWindow:  <not set> -> Claude Code's 'auto': ~400k on 1M-context models "
-                 f"(compacts near 367k) from Claude Code 2.1.334, rolling out; ~967k before "
-                 f"(installed: {shown})")
+        if version is not None and version < AUTO_400K_VERSION:
+            when = f"your Claude Code ({shown}) still compacts near 967k on 1M-context models"
+        else:
+            when = (f"Claude Code's 'auto' (installed: {shown}): ~400k on 1M-context models, compacting "
+                    f"near 367k, from 2.1.334 as it rolls out; a one-time prompt can keep 1M "
+                    f"(`/autocompact` changes it)")
+        L.append(f"  autoCompactWindow:  <not set> -> {when}")
     elif not isinstance(window, int) or not (WINDOW_MIN <= window <= WINDOW_MAX):
         L.append(f"  autoCompactWindow:  {window!r}  <-- OUT OF RANGE "
                  f"({WINDOW_MIN:,}-{WINDOW_MAX:,}); Claude Code may ignore it")
@@ -247,9 +249,13 @@ def _proxy_lines() -> list[str]:
                     if mem else ""))
     except Exception:
         pass
-    fb = config.section("fallback")
-    if fb.get("global_off"):
-        L.append(f"    REWRITING OFF by automatic fallback ({fb.get('at')}): {fb.get('why')}")
+    try:
+        from . import proxy as _proxy
+        paused = _proxy.pause_line()
+    except Exception:
+        paused = None
+    if paused:
+        L.append(f"    {paused}")
     L.append(f"    service: {'installed' if service.installed() else 'not installed'} ({service.platform()}); "
              f"interpreter {service.python()}"
              + ("" if Path(service.python()).exists() else "  <-- MISSING: run setup again"))

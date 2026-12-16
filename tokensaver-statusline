@@ -11,7 +11,9 @@
 #                       enough), and it can still grow if you wait
 #   ⚡18%       green   the same, and nothing left that waiting would improve
 #   ⚡          default healthy, no estimate for this session yet
-#   ⚡0%        default rewriting stopped by the automatic fallback (nothing saved)
+#   ⚡0%        default rewriting is off in the proxy's settings (nothing saved)
+#   ⚡paused    red     the automatic safety pause (it ends by itself; `tokensaver status`
+#                       says why and when)
 #   ⚡down      red     proxy not answering for 20 s (a shorter miss shows ⚡)
 # (Shown with a space after the ⚡: terminals and status-line renderers disagree on its
 # width, 1 or 2 columns, and a redraw then drew the next character twice: "⚡62%" read
@@ -65,7 +67,9 @@ case "${ANTHROPIC_BASE_URL:-}" in
       else
         badge="⚡"                     # not answering yet: say nothing alarming
       fi
-    elif printf '%s' "$h" | grep -q '"fallback": true' || printf '%s' "$h" | grep -q '"rewrite": "off"'; then
+    elif printf '%s' "$h" | grep -q '"fallback": true'; then
+      badge="\033[31m⚡ paused\033[0m"   # automatic pause: `tokensaver status` says why and until when
+    elif printf '%s' "$h" | grep -q '"rewrite": "off"'; then
       badge="⚡ 0%"
     else
       pct=""

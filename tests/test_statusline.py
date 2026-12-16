@@ -72,6 +72,26 @@ class BadgeTest(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_the_safety_pause_is_red_and_says_paused(self):
+        class Paused(Health):
+            def do_GET(self):
+                body = json.dumps({"ok": True, "rewrite": "forward", "fallback": True,
+                                   "paused_until": time.time() + 3600}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+        srv = ThreadingHTTPServer(("127.0.0.1", self.port), Paused)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            out = self.badge()
+            self.assertIn("paused", out, "a pause must never look like '0% to save right now'")
+            self.assertIn("\033[31m", out)
+            self.assertNotIn("0%", out)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
     def test_an_empty_cache_from_the_old_script_is_checked_again(self):
         cache = Path(self.tmp) / f"tokensaver-health-{os.getuid()}-{self.port}"
         cache.write_text("")                       # what the old script left after one miss

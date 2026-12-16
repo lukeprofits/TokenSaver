@@ -68,7 +68,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import names
+from . import claude_settings, names
 from . import __version__, audit, background as bg, cachettl, compress, config, passes, paste, pricing, sim, transcripts
 
 # Tokens per signature char when this machine can't measure (see thinking_factors):
@@ -1110,7 +1110,8 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
                      for k in kept_warm if k not in rebuilt)
     # Requests past the size Claude Code 2.1.334+ compacts at (its 'auto' window on 1M models):
     # those sessions no longer grow this big, so this share of the saving may not recur.
-    big_k = {k for k, s in enumerate(plain) if s > AUTO_COMPACT_AT}
+    compact_at, compact_src = claude_settings.compacts_at(model, AUTO_COMPACT_AT)
+    big_k = {k for k, s in enumerate(plain) if s > compact_at}
     model_parts: dict[str, int] = {}
     price([r.context for r in reqs], set(), parts=model_parts)      # what was billed, as modelled
     return {"requests": len(reqs), "model": model, "breaks": breaks, "counted": len(removed_at),
@@ -1130,7 +1131,7 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
             "ours_cost_factor_hi": round(price(ours_hi, rebuilt, kept_warm, bump_events, ours_ttls), 4),
             # plain Claude Code with only the cache lifetime changed: that part of the saving
             "plain_cost_ours_ttl": round(price(plain, set(), t=ours_ttls), 4),
-            "over_auto_compact": {"requests": len(big_k),
+            "over_auto_compact": {"requests": len(big_k), "at": compact_at, "source": compact_src,
                                   "plain_cost": round(price(plain, set(), only=big_k), 4),
                                   "ours_cost": round(price(ours, rebuilt, kept_warm, bump_events,
                                                            ours_ttls, only=big_k), 4)},
@@ -1392,17 +1393,25 @@ def cache_lifetime_line(rows: list[dict], decision: dict | None = None, main_ttl
 def auto_compact_line(rows: list[dict]) -> str:
     """How much of the result came from requests past Claude Code's newer auto-compaction size."""
     over = [r["over_auto_compact"] for r in rows if r.get("over_auto_compact")]
+    if not over:
+        return f" sessions past {AUTO_COMPACT_AT // 1000}K tokens: none"
+    # The size and its source for most of the history (one machine: almost always one value).
+    main = max(over, key=lambda o: o.get("requests", 0) + 1e-9 * o.get("plain_cost", 0))
+    at, source = main.get("at", AUTO_COMPACT_AT), main.get("source", "Claude Code's auto setting")
+    where = f"{at // 1000}K tokens ({source})"
+    if at >= 900_000:
+        return f" Claude Code compacts near {where}: your sessions are not affected by 2.1.334's smaller default"
     n = sum(o["requests"] for o in over)
     if not n:
-        return f" sessions past {AUTO_COMPACT_AT // 1000}K tokens: none"
+        return f" sessions past {where}: none"
     plain = sum(r.get("plain_cost", 0) for r in rows)
     saved = plain - sum(r.get("ours_cost", 0) for r in rows)
     o_plain = sum(o["plain_cost"] for o in over)
     o_saved = o_plain - sum(o["ours_cost"] for o in over)
     share = f"{100 * o_saved / saved:.0f}% of the saving" if saved > 0 else f"${o_saved:,.2f} of the saving"
-    return (f" requests past {AUTO_COMPACT_AT // 1000}K tokens: {n:,} ({100 * o_plain / plain if plain else 0:.0f}% of the "
-            f"plain cost, {share}); Claude Code 2.1.334+ compacts sessions before this size by "
-            f"default, so expect that part to shrink")
+    return (f" requests past {where}: {n:,} ({100 * o_plain / plain if plain else 0:.0f}% of the plain cost, "
+            f"{share}); Claude Code now compacts before this size (2.1.334+, rolling out), so expect "
+            f"that part to shrink")
 
 
 def keepalive_line(rows: list[dict], ends) -> str:

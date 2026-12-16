@@ -1047,6 +1047,27 @@ def main() -> int:
         post(base + "/v1/messages?refuse_edit", raw20r, h20r)
         check("that session is relayed plain from then on",
               len(RECEIVED) - n0 == 1 and RECEIVED[-1]["body"] == raw20r, "it would be refused every turn")
+        proxy._FELL_BACK.clear(); proxy._FELL_BACK_AT.clear()        # as a proxy restart would
+        n0 = len(RECEIVED)
+        post(base + "/v1/messages", raw20r, h20r)
+        check("a session that fell back stays plain after a proxy restart",
+              len(RECEIVED) - n0 == 1 and RECEIVED[-1]["body"] == raw20r,
+              "a restart would resume rewriting it and count the same session again")
+        proxy.config.set_section("fallback", {"reset_at": time.time()})
+        n0 = len(RECEIVED)
+        post(base + "/v1/messages", raw20r, h20r)
+        check("`--reset-fallback` resumes rewriting a session that had stopped",
+              len(RECEIVED) - n0 == 1 and RECEIVED[-1]["body"] != raw20r, "the reset would not reach it")
+        h20b = dict(headers, **{"x-claude-code-session-id": "s20-refused-bind"})
+        n0 = len(RECEIVED)
+        st, _, _, _ = post(base + "/v1/messages?refuse_edit&bind400", raw20r, h20b)
+        tries = RECEIVED[n0:]
+        last = json.loads(tries[-1]["body"]) if tries else {}
+        check("refused, then Claude Code's own body fails the thinking check: it goes with drop_block",
+              st == 200 and len(tries) == 3 and tries[1]["body"] == raw20r
+              and (last.get("thinking") or {}).get("block_binding") == {"prefix_mismatch_behavior": "drop_block"}
+              and "s20-refused-bind" in proxy._FELL_BACK and proxy._drop_block_on("s20-refused-bind"),
+              "on Fable 5.2 every fallback session would fail its next turn")
         h20a = dict(headers, **{"x-claude-code-session-id": "s20-refused-all"})
         n0 = len(RECEIVED)
         st, _, outa, _ = post(base + "/v1/messages?refuse_all", raw20r, h20a)

@@ -1006,21 +1006,89 @@ def _session_setup(session: str | None, messages: list | None = None,
 # A rewrite that ever breaks the prompt cache bills the whole history as fresh
 # input on every turn, silently. So the proxy watches for it and stops itself:
 # a session whose cache stops being read while it should be warm, or whose
-# rewrites keep failing, goes back to plain relay; two such sessions in a day
-# turn rewriting off everywhere until a person clears it. Requests that are
-# legitimately cold do not count: a session's first, one after a gap longer
-# than the cache TTL, and the one that applies a compaction.
+# rewrites keep failing, or whose rewritten request the API refused, goes back
+# to plain relay for good (kept on disk, so a restart does not resume it). Two
+# such sessions in a day PAUSE rewriting everywhere: never off for good, since a
+# user who forgot TokenSaver exists would think it simply does nothing. The pause
+# ends by itself (24 h, then 3 days, then 7 at most if it keeps tripping), ends at
+# once when the code changes (an update is when a fix arrives), and shows as a red
+# `⚡paused` in every status line while it lasts. Requests that are legitimately
+# cold do not count: a session's first, one after a gap longer than the cache
+# TTL, and the one that applies a compaction.
 
 FALLBACK_ZERO_RUN = 3
 FALLBACK_ERRORS = (3, 10)        # 3 rewrite errors within the last 10 requests
 FALLBACK_GLOBAL = (2, 86400)     # 2 session fallbacks within 24h
+PAUSE_S = (86400, 3 * 86400, 7 * 86400)   # successive pauses; the last one repeats
+PAUSE_RETRIP_S = 86400           # tripping again this soon after a pause ends: the next, longer one
+PAUSE_CLEAN_S = 7 * 86400        # this long since the last pause ended: back to the first
 _WATCH: dict[str, dict] = {}
 _FELL_BACK: set[str] = set()
+_FELL_BACK_AT: dict[str, float] = {}    # when each fell back, to honour a later reset
 
 
-def _global_off() -> dict:
+def _pause_of(st: dict) -> dict:
+    """The pause recorded in the fallback section, reading the old permanent switch
+    (`global_off`, before 2026-12) as a pause that began at its `at`."""
+    p = dict(st.get("pause") or {})
+    if not p and st.get("global_off"):
+        try:
+            began = calendar.timegm(time.strptime(st.get("at") or "", "%Y-%m-%dT%H:%M:%SZ"))
+        except ValueError:
+            began = time.time()
+        p = {"at": began, "until": began + PAUSE_S[0], "rung": 0, "why": st.get("why"), "code": _CODE_ID}
+    return p
+
+
+def _global_off(now: float | None = None) -> dict:
+    """The pause in force now, or {}. A pause ends at its `until`, or when the code changed."""
+    now = time.time() if now is None else now
     st = config.section("fallback")
-    return st if st.get("global_off") else {}
+    p = _pause_of(st)
+    if not p or p.get("ended"):
+        return {}
+    if now < p["until"] and p.get("code") == _CODE_ID:
+        return dict(p, why=p.get("why"))
+    try:                       # first sight of its end: record it once
+        p["ended"] = now
+        p["end_why"] = "the code changed" if p.get("code") != _CODE_ID else "its time was up"
+        st.pop("global_off", None)
+        st["pause"] = p
+        config.set_section("fallback", st)
+        vault.record("rewrite_resumed", tool="proxy", index=False,
+                     summary=f"rewriting resumed everywhere: {p['end_why']}", meta=p)
+    except Exception:
+        pass
+    return {}
+
+
+def pause_notice(now: float | None = None) -> str | None:
+    """`pause_line` the first time it is asked for a given pause (any `tokensaver` command
+    prints it), then None until the next pause."""
+    line = pause_line(now)
+    if not line:
+        return None
+    try:
+        st = config.section("fallback")
+        at = _pause_of(st).get("at")
+        if st.get("noticed") == at:
+            return None
+        st["noticed"] = at
+        config.set_section("fallback", st)
+    except Exception:
+        pass
+    return line
+
+
+def pause_line(now: float | None = None) -> str | None:
+    """One line for status / doctor / --stats while rewriting is paused, else None."""
+    p = _global_off(now)
+    if not p:
+        return None
+    left = max(0, p["until"] - (time.time() if now is None else now))
+    when = f"{left / 3600:.0f} h" if left < 2 * 86400 else f"{left / 86400:.1f} days"
+    return (f"TokenSaver is PAUSED (rewriting off, Claude works as plain Claude): {p.get('why')}. "
+            f"Resumes by itself in {when}, or now with `tokensaver proxy --reset-fallback`.")
 
 
 def _watch(session: str | None, request_class: str | None, path: str,
@@ -1028,7 +1096,7 @@ def _watch(session: str | None, request_class: str | None, path: str,
     """Called after the relay with the real usage. Never raises into it."""
     if not session or (request_class or "main") != "main" or path.split("?")[0] != "/v1/messages":
         return
-    if not stats or session in _FELL_BACK:
+    if not stats or _fell_back(session):
         return
     now = time.time()
     w = _WATCH.setdefault(session, {"last": None, "zero": 0, "errors": []})
@@ -1049,23 +1117,73 @@ def _watch(session: str | None, request_class: str | None, path: str,
         _fall_back(session, why)
 
 
-def _fall_back(session: str, why: str) -> None:
-    """Stop rewriting this session (and everywhere after FALLBACK_GLOBAL). Never raises."""
-    now = time.time()
+def _fb_path(session: str):
+    return _state_path(session).with_suffix(".fellback.json")
+
+
+def _fell_back(session: str | None) -> bool:
+    """This session stopped rewriting, here or before a restart (and after the last reset)."""
+    if not session:
+        return False
+    reset_at = config.section("fallback").get("reset_at", 0)
+    if session in _FELL_BACK:
+        if _FELL_BACK_AT.get(session, time.time()) > reset_at:
+            return True
+        _FELL_BACK.discard(session)     # `--reset-fallback` ran in another process since
+        _WATCH.pop(session, None)
+    try:
+        p = _fb_path(session)           # its own small file: checked on every request
+        fb = json.loads(p.read_text()) if p.exists() else None
+        if fb and fb.get("at", 0) > reset_at:
+            _FELL_BACK.add(session)
+            _FELL_BACK_AT[session] = fb["at"]
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _fall_back(session: str, why: str, now: float | None = None) -> None:
+    """Stop rewriting this session; after FALLBACK_GLOBAL, pause it everywhere. Never raises."""
+    now = time.time() if now is None else now
+    if _fell_back(session):
+        return                          # already counted (e.g. before a restart)
     _FELL_BACK.add(session)
+    _FELL_BACK_AT[session] = now
+    try:
+        p = _fb_path(session)
+        p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        p.write_text(json.dumps({"at": now, "why": why[:300]}))
+    except Exception:
+        pass
     st = config.section("fallback")
-    recent = [e for e in st.get("events", []) if now - e.get("t", 0) < FALLBACK_GLOBAL[1]]
+    prev = _pause_of(st)
+    since = max(prev.get("ended") or prev.get("until") or 0, st.get("reset_at", 0))
+    recent = [e for e in st.get("events", [])
+              if now - e.get("t", 0) < FALLBACK_GLOBAL[1] and e.get("t", 0) > since]
     recent.append({"t": now, "session": session, "why": why})
     st["events"] = recent[-20:]
-    if len(recent) >= FALLBACK_GLOBAL[0] and not st.get("global_off"):
-        st.update(global_off=True, at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
-                  why=f"{len(recent)} sessions fell back within 24h; last: {why}")
+    paused = None
+    if len(recent) >= FALLBACK_GLOBAL[0] and not _global_off(now):
+        last_end = prev.get("ended") or prev.get("until")
+        rung = 0
+        if last_end and prev.get("code") == _CODE_ID:
+            if now - last_end < PAUSE_RETRIP_S:
+                rung = min(prev.get("rung", 0) + 1, len(PAUSE_S) - 1)
+            elif now - last_end < PAUSE_CLEAN_S:
+                rung = prev.get("rung", 0)
+        paused = {"at": now, "until": now + PAUSE_S[rung], "rung": rung, "code": _CODE_ID,
+                  "why": f"{len(recent)} sessions fell back within 24h; last: {why}"}
+        st.pop("global_off", None)
+        st["pause"] = paused
+        st["events"] = []                # the next pause counts from this one's end
     try:
         config.set_section("fallback", st)
         vault.record("rewrite_fallback", tool="proxy", session_id=session,
                      summary=f"rewriting stopped for this session: {why}"
-                             + (" (and globally)" if st.get("global_off") else ""),
-                     meta={"why": why, "global_off": bool(st.get("global_off"))}, index=False)
+                             + (f" (and paused everywhere for {PAUSE_S[paused['rung']] // 86400} days)"
+                                if paused else ""),
+                     meta={"why": why, "pause": paused}, index=False)
     except Exception:
         pass
 
@@ -1754,7 +1872,7 @@ def _rewrite(body: bytes | None, path: str, request_class: str | None,
                 # different conversation (message 0 is not the main's) is written by plain
                 # Claude Code too; the same one is a miss TokenSaver caused.
                 return body, {"aux_unmatched": "same" if _same_start(session, messages) else "separate"}
-            if session in _FELL_BACK or _global_off():
+            if _fell_back(session) or _global_off():
                 return body, {}
             messages, stats = _bg_peek(messages, session)
             _keep_loaded(request, stats)
@@ -1769,7 +1887,7 @@ def _rewrite(body: bytes | None, path: str, request_class: str | None,
             return out, dict(stats, auxiliary=True, bytes_in=len(body), bytes_out=len(out))
         except Exception as exc:
             return body, {"error": f"{type(exc).__name__}: {exc}"}
-    if session in _FELL_BACK:
+    if _fell_back(session):
         return body, {"fallback": "session"}
     if _global_off():
         return body, {"fallback": "global"}
@@ -2014,7 +2132,8 @@ class Handler(BaseHTTPRequestHandler):
                                   "bg_compact": BG_COMPACT, "audit": audit.status(),
                                   "thinking_rate": {str(m): {"value": round(c["value"], 4), "why": c["why"]}
                                                     for m, c in list(_SIG.items()) if m},
-                                  "fallback": bool(_global_off()), "version": __version__,
+                                  "fallback": bool(_global_off()), "paused_until": _global_off().get("until"),
+                                  "version": __version__,
                                   "pid": os.getpid(), "started": _STARTED,
                                   "inflight": _INFLIGHT[0], "code": _CODE_ID, "estimate": True,
                                   "keepalive": keepalive.held(),
@@ -2071,10 +2190,15 @@ class Handler(BaseHTTPRequestHandler):
         """A 400/422 on a /v1/messages request -> (response, status, bytes sent last).
 
         A preserved-thinking 400 is retried once with drop_block (see `_BINDING_ERR`). Any other
-        refusal of bytes we changed is resent once as Claude Code's own body: since 2.1.334 Claude
-        Code answers an unknown 400 by dropping the session's earlier thinking for good, so our
-        mistake must never reach it. If that body passes, the session falls back to plain relay;
-        if it fails too, its error is what plain Claude would have got, and that is relayed."""
+        refusal of bytes we changed is resent once as Claude Code's own body, so the turn does not
+        fail and Claude Code (2.1.334+: "an unknown 400 or 422 is silently resent, then without
+        earlier thinking") does not retry into the same refusal. If that body passes, the session
+        falls back to plain relay. That has a cost, and it is stated plainly: Claude's earlier
+        thinking was bound to the bytes TokenSaver sent, so in Claude Code's own history it fails
+        the prefix check and is dropped (or drop_block removes it), and the cache is written once
+        more. If Claude Code's body is refused too, that error is what plain Claude would have
+        got, and it is relayed. No refusal has been seen; this is insurance against a pass bug or
+        a new API rule."""
         def attempt(data: bytes, hdrs: dict):
             try:
                 r = send(data, hdrs)
@@ -2744,9 +2868,9 @@ def stats(limit: int = 12) -> str:
     lines += _prune_lines()
     lines += _token_lines()
     fb = config.section("fallback")
-    if fb.get("global_off"):
-        lines += [f"*** REWRITING IS OFF (automatic fallback, {fb.get('at')}): {fb.get('why')}",
-                  "    Requests are relayed unchanged. Clear with `tokensaver proxy --reset-fallback`.", ""]
+    paused = pause_line()
+    if paused:
+        lines += [f"*** {paused}", ""]
     elif fb.get("events"):
         lines += [f"Session fallbacks in the last day: {len(fb['events'])} "
                   f"(last: {fb['events'][-1].get('why')})", ""]
@@ -2803,8 +2927,8 @@ def main(argv: list[str] | None = None) -> int:
         print(stats())
         return 0
     if "--reset-fallback" in args:
-        config.set_section("fallback", {})
-        print("fallback cleared: rewriting resumes on the next proxy start")
+        config.set_section("fallback", {"reset_at": time.time()})
+        print("fallback cleared: rewriting resumes now, also for sessions that had stopped")
         return 0
     try:
         return serve()
