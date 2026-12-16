@@ -1,8 +1,9 @@
 """Keep Claude Code working when the proxy is down.
 
 Run every 15 s by launchd (StartInterval) or a systemd timer. Claude Code has
-no fallback for an unreachable ANTHROPIC_BASE_URL, so when the proxy fails two
-checks in a row this takes our settings.json entries out (`routing.disable`):
+no fallback for an unreachable ANTHROPIC_BASE_URL, so when nothing answers on
+the proxy's port for two checks in a row (or it answers too slowly for two
+minutes) this takes our settings.json entries out (`routing.disable`):
 new launches go straight to Anthropic, as if TokenSaver were not installed.
 When the proxy answers again it puts them back. Sessions already running keep
 the address they started with; the service manager restarts the proxy in
@@ -16,12 +17,18 @@ and never fights the user: a key someone else changed is left alone (see
 from __future__ import annotations
 
 import json
+import socket
 import time
 import urllib.request
 
 from . import config, routing, vault
 
 FAILS_TO_DISABLE = 2
+# A proxy that takes the connection but answers slowly is alive and still relaying
+# (measured 2026-12-10: three bypasses of 25-82 s while a session's requests went
+# through it with its cache read). A truly hung one hangs Claude's requests too, so
+# it is still bypassed, after 2 minutes of slow checks instead of 15 s.
+SLOW_TO_DISABLE = 8
 STATE = vault.VAULT_DIR / "watchdog.json"
 
 
@@ -34,6 +41,32 @@ def healthy(timeout: float = 2.0) -> bool:
         except Exception:
             continue
     return False
+
+
+def listening(timeout: float = 1.0) -> bool:
+    """Something accepts connections on the proxy's port."""
+    try:
+        with socket.create_connection(("127.0.0.1", int(config.get("port"))), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def probe() -> str:
+    """"ok", "refused" (nothing listening: down) or "slow" (it takes the connection
+    but gives no healthy answer in time)."""
+    if not listening():
+        return "refused"
+    return "ok" if healthy() else "slow"
+
+
+def _kind(result) -> str:
+    """A check's result: older callers and tests pass a bool (False = down)."""
+    if result is True:
+        return "ok"
+    if result is False or result is None:
+        return "refused"
+    return result if result in ("ok", "refused", "slow") else "slow"
 
 
 def _load() -> dict:
@@ -76,6 +109,10 @@ def revive() -> str | None:
         if service.platform() == "macos":
             if service.PLIST.exists() and not service._loaded(service.LABEL):
                 r = service._run(["launchctl", "bootstrap", service._domain(), str(service.PLIST)])
+                if r.returncode != 0 and service._loaded(service.LABEL):
+                    # "Bootstrap failed: 5" for a job that was loaded after all: the first
+                    # `launchctl print` failed, not the job (seen 2026-12-10 and 12-11).
+                    return None
                 return "proxy job reloaded" if r.returncode == 0 else f"reload failed: {r.stderr.strip()[:120]}"
         elif service.platform() == "linux":
             if service.UNIT.exists() and not service.running() and \
@@ -87,7 +124,32 @@ def revive() -> str | None:
     return None
 
 
-def once(check=healthy) -> str:
+def _free_gb() -> float | None:
+    try:
+        from . import machine
+        b = machine.available_bytes()
+        return round(b / 1e9, 1) if b else None
+    except Exception:
+        return None
+
+
+def _run_ended(st: dict, now: float) -> None:
+    """A run of failed checks just ended: one event says how it failed and for how
+    long, with the free memory at its start, so the next one shows its cause."""
+    kind, since = st.pop("bad_kind", None), st.pop("bad_since", None)
+    mem = st.pop("bad_free_gb", None)
+    if not kind or not since:
+        return
+    try:
+        vault.record("proxy_" + ("slow" if kind == "slow" else "down"), tool="watchdog", index=False,
+                     summary=f"proxy {'slow to answer' if kind == 'slow' else 'not answering'} for "
+                             f"{round(now - since)} s (free memory {mem} GB)",
+                     meta={"kind": kind, "seconds": round(now - since), "free_gb": mem})
+    except Exception:
+        pass
+
+
+def once(check=probe) -> str:
     """One check. Returns what it did (for logs and tests)."""
     try:
         # An unfinished local AI download (laptop asleep, offline, logged out)
@@ -122,8 +184,9 @@ def once(check=healthy) -> str:
         if not rs.get("managed"):
             return "not managing routing"
         st = _load()
-        ok = check()
-        if not ok:
+        now = time.time()
+        kind = _kind(check())
+        if kind == "refused":                # only a proxy that is not there needs starting
             revived = revive()
             if revived:
                 try:
@@ -131,21 +194,31 @@ def once(check=healthy) -> str:
                 except Exception:
                     pass
                 if revived.startswith("proxy") and service_wait_health():
-                    ok = True
+                    kind = "ok"
+        ok = kind == "ok"
+        if ok:
+            _run_ended(st, now)
+        elif not st.get("bad_since"):
+            st.update(bad_since=now, bad_kind=kind, bad_free_gb=_free_gb())
+        elif kind == "refused":
+            st["bad_kind"] = "refused"
         st["fails"] = 0 if ok else int(st.get("fails") or 0) + 1
-        st["last"] = time.time()
+        st["down"] = int(st.get("down") or 0) + 1 if kind == "refused" else 0
+        st["last"] = now
         did = "no change"
         if ok and not rs.get("on") and rs.get("why", "").startswith("watchdog"):
             did = "restored: " + routing.enable("watchdog: proxy healthy again", backup=False)
         elif ok and routing.pause_due(rs):
             did = "pause over: " + routing.enable("watchdog: pause ended at midnight", backup=False)
-        elif not ok and rs.get("on") and st["fails"] >= FAILS_TO_DISABLE:
-            did = "bypassed: " + routing.disable("watchdog: proxy not answering", backup=False)
+        elif not ok and rs.get("on") and (st["down"] >= FAILS_TO_DISABLE or st["fails"] >= SLOW_TO_DISABLE):
+            why = "proxy not answering" if st["down"] >= FAILS_TO_DISABLE else "proxy too slow to answer"
+            did = "bypassed: " + routing.disable(f"watchdog: {why}", backup=False)
         _save(st)
         if did != "no change":
             try:
                 vault.record("routing_flip", tool="watchdog", index=False, summary=did,
-                             meta={"healthy": ok, "fails": st["fails"]})
+                             meta={"healthy": ok, "fails": st["fails"], "kind": kind,
+                                   "free_gb": st.get("bad_free_gb")})
             except Exception:
                 pass
         return did

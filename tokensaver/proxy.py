@@ -2547,6 +2547,8 @@ def _maybe_prune() -> None:
         except Exception:
             pass
         _prune_fellback(now)
+        if _SERVING:
+            _rotate_log()                 # between restarts too: it grew 46 MB in ~10 days
     threading.Thread(target=run, daemon=True).start()
 
 
@@ -2596,12 +2598,29 @@ _CODE_ID = code_id()
 
 
 def _rotate_log() -> None:
+    """Copy, then truncate in place: launchd and systemd hold the file open (append
+    mode), so a rename would leave this process writing into the old file."""
     log = vault.VAULT_DIR / "proxy.log"
     try:
         if log.stat().st_size > LOG_MAX_BYTES:
-            log.replace(log.with_suffix(".log.1"))
+            import shutil
+            shutil.copyfile(log, log.with_suffix(".log.1"))
+            os.truncate(log, 0)
     except OSError:
         pass
+
+
+_CLIENT_GONE = (ConnectionResetError, BrokenPipeError, TimeoutError)
+
+
+class _Server(ThreadingHTTPServer):
+    def handle_error(self, request, client_address) -> None:
+        """A client that hung up (the status line gives up after 0.3 s) is not an error:
+        the default printed a traceback for each (36,869 of them, 46 MB, in ~10 days)."""
+        import sys
+        if isinstance(sys.exc_info()[1], _CLIENT_GONE):
+            return
+        super().handle_error(request, client_address)
 
 
 def serve(port: int = PORT, upstream: str = UPSTREAM, service: bool = False) -> int:
@@ -2617,7 +2636,7 @@ def serve(port: int = PORT, upstream: str = UPSTREAM, service: bool = False) -> 
     logged = False
     while True:
         try:
-            server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+            server = _Server(("127.0.0.1", port), Handler)
             break
         except OSError as exc:
             if not service:
