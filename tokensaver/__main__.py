@@ -66,6 +66,11 @@ def _toggle(cmd: str) -> int:
             state = "on"
         elif str(rs.get("why", "")).startswith("pause") and rs.get("until"):
             state = f"paused until {time.strftime('%a %H:%M', time.localtime(float(rs['until'])))}"
+        elif str(rs.get("why", "")).startswith("lost:"):
+            state = "off: " + rs["why"][len("lost: "):]
+        elif routing.lost(rs):
+            state = ("on, but something removed it from settings.json: new sessions go straight to "
+                     "Anthropic until the watchdog puts it back (`tokensaver on` now)")
         elif str(rs.get("why", "")).startswith("off"):
             state = "off (`tokensaver on` to turn it back on)"
         elif str(rs.get("why", "")).startswith("watchdog"):
@@ -73,6 +78,12 @@ def _toggle(cmd: str) -> int:
         else:
             state = "off (not set up: `tokensaver setup`)"
         print(f"TokenSaver is {state}; proxy {'answering' if h else 'not answering'}")
+        line = routing.lost_line(rs)
+        if line and not line.startswith("TokenSaver is off"):
+            print(line)
+        pinned = service.pinned_python()
+        if pinned and not Path(pinned).exists():
+            print(f"the proxy's Python is gone ({pinned}): run `tokensaver update`")
         try:
             from . import proxy as _proxy
             paused = _proxy.pause_line()
@@ -266,6 +277,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd != "status" and sys.stderr.isatty():
         try:
             notice = proxy.pause_notice()
+            if notice:
+                print(f"\n*** {notice}\n", file=sys.stderr)
+        except Exception:
+            pass
+        try:
+            from . import routing as _routing
+            notice = _routing.lost_notice()
             if notice:
                 print(f"\n*** {notice}\n", file=sys.stderr)
         except Exception:

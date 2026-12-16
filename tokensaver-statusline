@@ -15,6 +15,8 @@
 #   ⚡paused 5h red     the automatic safety pause and the time left (it ends by itself;
 #                       `tokensaver status` says why)
 #   ⚡down      red     proxy not answering for 20 s (a shorter miss shows ⚡)
+#   ⚡not routed red    TokenSaver is on, but this session does not go through it
+#                       (restart it; `tokensaver status` says why)
 # (Shown with a space after the ⚡: terminals and status-line renderers disagree on its
 # width, 1 or 2 columns, and a redraw then drew the next character twice: "⚡62%" read
 # "⚡662%", "⚡0%" "⚡00%". With the space, a doubled space is invisible.)
@@ -104,6 +106,16 @@ case "${ANTHROPIC_BASE_URL:-}" in
       else
         badge="⚡"
       fi
+    fi
+    ;;
+  *)
+    # TokenSaver means to be on (routing.json) but this session does not go through it:
+    # its entries were removed from settings.json by something else, a shell variable
+    # overrides them, or the session started before setup. Seen 2026-12-16: a machine
+    # that went straight to Anthropic for 4 weeks with nothing on screen saying so.
+    rj="$HOME_DIR/routing.json"
+    if [ -f "$rj" ] && grep -q '"managed": true' "$rj" 2>/dev/null && grep -q '"on": true' "$rj" 2>/dev/null; then
+      badge="\033[31m⚡ not routed\033[0m"
     fi
     ;;
 esac

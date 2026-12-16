@@ -11,7 +11,8 @@ also run without a login session.
 
 The interpreter is pinned to the real path of the Python that ran setup
 (`os.path.realpath(sys.executable)`), so a pyenv shim or a PATH change cannot
-switch it later; doctor warns if that file disappears.
+switch it later; a Homebrew Python is pinned by its `opt` link instead, which
+survives `brew upgrade` (`stable_path`). Doctor and status warn if it disappears.
 """
 
 from __future__ import annotations
@@ -46,7 +47,42 @@ def platform() -> str:
 
 
 def python() -> str:
-    return os.path.realpath(sys.executable)
+    return stable_path(os.path.realpath(sys.executable))
+
+
+def stable_path(real: str) -> str:
+    """A Homebrew Cellar path names one patch version (`Cellar/python@3.15/3.15.2/...`), and
+    `brew upgrade` deletes that folder in its cleanup: the services would then point at a
+    missing file. The formula's `opt/<formula>` link moves with upgrades, so it is used when it
+    is the same file now. Anything else (pyenv, the system Python) keeps its real path."""
+    parts = real.split(os.sep)
+    if "Cellar" not in parts:
+        return real
+    i = parts.index("Cellar")
+    if len(parts) < i + 4:
+        return real
+    opt = os.sep.join(parts[:i] + ["opt", parts[i + 1]] + parts[i + 3:])
+    try:
+        if os.path.exists(opt) and os.path.samefile(opt, real):
+            return opt
+    except OSError:
+        pass
+    return real
+
+
+def pinned_python() -> str | None:
+    """The interpreter the installed proxy job runs (None when not installed)."""
+    try:
+        if platform() == "macos" and PLIST.exists():
+            import plistlib
+            return (plistlib.loads(PLIST.read_bytes()).get("ProgramArguments") or [None])[0]
+        if platform() == "linux" and UNIT.exists():
+            for line in UNIT.read_text().splitlines():
+                if line.startswith("ExecStart="):
+                    return line.split("=", 1)[1].split()[0]
+    except Exception:
+        return None
+    return None
 
 
 def _run(args: list[str], timeout: int = 20) -> subprocess.CompletedProcess:
@@ -105,8 +141,19 @@ def plist_text() -> str:
 # takes our entries out with any Python it can find, touching only keys that
 # still hold exactly our values.
 _FALLBACK_PY = r'''
-import json, os, sys
+import json, os, sys, time
 p, ours = sys.argv[1], json.loads(sys.argv[2])
+try:
+    # Say why in routing.json, so status and doctor explain it (seen 2026-12-16: a machine
+    # whose routing vanished with routing.json still saying "on" and no reason anywhere).
+    st_path = sys.argv[3]
+    st = json.load(open(st_path))
+    if st.get("on"):
+        st.update(on=False, at=time.time(), why="lost: TokenSaver's Python or code was missing (" + sys.argv[4] + ")")
+        open(st_path + ".tmp", "w").write(json.dumps(st, indent=1))
+        os.replace(st_path + ".tmp", st_path)
+except Exception:
+    pass
 try:
     real = os.path.realpath(p)
     d = json.load(open(real))
@@ -139,10 +186,19 @@ def watchdog_command(settings: Path | None = None) -> str:
     from . import routing
     settings = settings or routing.SETTINGS
     q = shlex.quote
-    return (f'if [ -x {q(python())} ] && [ -f {q(str(CLI))} ]; then exec {q(python())} {q(str(CLI))} watchdog; fi; '
-            f'for p in {q(python())} /usr/bin/python3 /opt/homebrew/bin/python3 /usr/local/bin/python3 python3; do '
+    py, cli = q(python()), q(str(CLI))
+    # The code is there but the pinned Python is not (a Homebrew upgrade deleted it): the real
+    # watchdog still runs, on any Python 3.9+, so a dead proxy is bypassed the normal way
+    # (recorded, with its reason, and put back by itself once the proxy answers again).
+    ok39 = q("import sys; sys.exit(sys.version_info < (3, 9))")
+    return (f'if [ -x {py} ] && [ -f {cli} ]; then exec {py} {cli} watchdog; fi; '
+            f'if [ -f {cli} ]; then for p in /opt/homebrew/bin/python3 /usr/local/bin/python3 python3 '
+            f'/usr/bin/python3; do if command -v "$p" >/dev/null 2>&1 && "$p" -c {ok39} >/dev/null 2>&1; then '
+            f'exec "$p" {cli} watchdog; fi; done; fi; '
+            f'for p in {py} /usr/bin/python3 /opt/homebrew/bin/python3 /usr/local/bin/python3 python3; do '
             f'if command -v "$p" >/dev/null 2>&1 && "$p" -c "" >/dev/null 2>&1; then '
-            f'exec "$p" -c {q(_FALLBACK_PY)} {q(str(settings))} {q(json.dumps(routing.wanted()))}; fi; done; '
+            f'exec "$p" -c {q(_FALLBACK_PY)} {q(str(settings))} {q(json.dumps(routing.wanted()))} '
+            f'{q(str(routing.STATE))} {py}; fi; done; '
             f'echo "TokenSaver watchdog: no Python found to remove routing from {settings}"')
 
 

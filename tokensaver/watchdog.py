@@ -17,6 +17,7 @@ and never fights the user: a key someone else changed is left alone (see
 from __future__ import annotations
 
 import json
+import os
 import socket
 import time
 import urllib.request
@@ -180,6 +181,18 @@ def once(check=probe) -> str:
     except Exception:
         pass
     try:
+        # The proxy job's interpreter deleted (a Homebrew upgrade's cleanup, a pyenv version
+        # removed): the proxy cannot start until setup pins a Python again. Said once per path.
+        from . import service
+        pinned = service.pinned_python()
+        wst = _load()
+        if pinned and not os.path.exists(pinned) and wst.get("py_missing") != pinned:
+            vault.record("service_python_missing", tool="watchdog", index=False,
+                         summary=f"the proxy's Python is gone ({pinned}): run `tokensaver update`")
+            _save(dict(wst, py_missing=pinned))
+    except Exception:
+        pass
+    try:
         rs = routing.state()
         if not rs.get("managed"):
             return "not managing routing"
@@ -206,7 +219,12 @@ def once(check=probe) -> str:
         st["down"] = int(st.get("down") or 0) + 1 if kind == "refused" else 0
         st["last"] = now
         did = "no change"
-        if ok and not rs.get("on") and rs.get("why", "").startswith("watchdog"):
+        # Entries something else took out of settings.json (TokenSaver's own removals set
+        # `on: false` first): put back while the proxy answers, at most once a day.
+        lost = routing.repair(now) if ok and rs.get("on") else None
+        if lost:
+            did = lost
+        elif ok and not rs.get("on") and rs.get("why", "").startswith("watchdog"):
             did = "restored: " + routing.enable("watchdog: proxy healthy again", backup=False)
         elif ok and routing.pause_due(rs):
             did = "pause over: " + routing.enable("watchdog: pause ended at midnight", backup=False)
@@ -216,9 +234,12 @@ def once(check=probe) -> str:
         _save(st)
         if did != "no change":
             try:
-                vault.record("routing_flip", tool="watchdog", index=False, summary=did,
-                             meta={"healthy": ok, "fails": st["fails"], "kind": kind,
-                                   "free_gb": st.get("bad_free_gb")})
+                meta = {"healthy": ok, "fails": st["fails"], "kind": kind, "free_gb": st.get("bad_free_gb")}
+                if lost:
+                    rs2 = routing.state()
+                    meta.update(what=rs2.get("lost_what"), settings_mtime=rs2.get("lost_mtime"))
+                vault.record("routing_lost" if lost else "routing_flip", tool="watchdog", index=False,
+                             summary=did, meta=meta)
             except Exception:
                 pass
         return did

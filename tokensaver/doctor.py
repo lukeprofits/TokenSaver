@@ -271,11 +271,23 @@ def _proxy_lines() -> list[str]:
     L.append(f"    service: {'installed' if service.installed() else 'not installed'} ({service.platform()}); "
              f"interpreter {service.python()}"
              + ("" if Path(service.python()).exists() else "  <-- MISSING: run setup again"))
+    pinned = service.pinned_python()
+    if pinned and pinned != service.python():
+        L.append(f"    proxy job runs {pinned}" + ("" if Path(pinned).exists() else
+                                                  "  <-- MISSING: the proxy cannot start; run `tokensaver update`"))
     rs = routing.state()
     if rs.get("managed"):
-        L.append(f"    routing: settings.json env {'ON' if routing.is_on() else 'off'} "
+        gone = routing.lost(rs)
+        state = ("MISSING: TokenSaver is on, but something else removed its entries (the watchdog puts "
+                 "them back while the proxy answers; `tokensaver on` now)" if gone == "missing" else
+                 f"MISSING: settings.json now points to {gone}" if gone else
+                 "ON" if routing.is_on() else "off")
+        L.append(f"    routing: settings.json env {state} "
                  f"({rs.get('why')}, {time.strftime('%m-%d %H:%M', time.localtime(rs.get('at', 0)))}; "
                  f"{rs.get('flips', 0)} watchdog flips)")
+        line = routing.lost_line(rs)
+        if line:
+            L.append(f"    {line}")
     else:
         L.append("    routing: shell aliases only (claude-ts); IDE sessions go direct")
     for o in routing.overridden():

@@ -156,6 +156,94 @@ def disable(why: str, backup: bool = True, forget: bool = False, until: float | 
     return f"removed {', '.join(changed)} from {SETTINGS}" if changed else "nothing of ours to remove"
 
 
+# Entries lost twice within this long: stop putting them back (something keeps removing them,
+# perhaps on purpose) and say so instead.
+LOST_AGAIN_S = 24 * 3600
+
+
+def lost(st: dict | None = None) -> str | None:
+    """Our entries gone from settings.json while TokenSaver means to be on, removed by
+    something other than TokenSaver (seen 2026-12-16 on a coworker's machine: routing.json
+    "on", 0 flips, no ANTHROPIC_BASE_URL). None when all is as meant (or the file will not
+    parse); "missing"; or the other address now in its place."""
+    st = state() if st is None else st
+    if not (st.get("managed") and st.get("on")):
+        return None
+    data = read_settings()
+    if data is None:
+        return None
+    env = data.get("env") if isinstance(data.get("env"), dict) else {}
+    cur = env.get("ANTHROPIC_BASE_URL")
+    if cur == wanted()["ANTHROPIC_BASE_URL"]:
+        return None
+    return "missing" if not cur else str(cur)
+
+
+def _settings_mtime() -> float | None:
+    try:
+        return SETTINGS.stat().st_mtime
+    except OSError:
+        return None
+
+
+def repair(now: float | None = None) -> str | None:
+    """From the watchdog, while the proxy answers: put lost entries back once; if they are
+    lost again within LOST_AGAIN_S, or another address is there now, stay off and say why.
+    Returns what it did, or None when nothing was lost."""
+    now = time.time() if now is None else now
+    st = state()
+    what = lost(st)
+    if what is None:
+        return None
+    mtime = _settings_mtime()
+    if what != "missing":
+        did = disable(f"lost: settings.json now points to {what}; `tokensaver setup` to go "
+                      "through TokenSaver to it", backup=False)
+        put_back = False
+    elif now - float(st.get("lost_at") or 0) < LOST_AGAIN_S:
+        did = disable("lost: something removed TokenSaver from settings.json twice in a day; "
+                      "`tokensaver on` turns it back on", backup=False)
+        put_back = False
+    else:
+        did = enable("watchdog: settings.json lost TokenSaver's entries; put back", backup=False)
+        put_back = True
+    _save_state(dict(state(), lost_at=now, lost_mtime=mtime, lost_put_back=put_back, lost_what=what))
+    return ("put back: " if put_back else "left off: ") + did
+
+
+def lost_line(st: dict | None = None, now: float | None = None) -> str | None:
+    """One line for status and doctor about the last loss (shown for a week, or while it
+    keeps TokenSaver off)."""
+    st = state() if st is None else st
+    changed = (f" (settings.json changed {time.strftime('%m-%d %H:%M', time.localtime(st['lost_mtime']))})"
+               if st.get("lost_mtime") else "")
+    if not st.get("on") and str(st.get("why", "")).startswith("lost:"):
+        return f"TokenSaver is off: {st['why'][len('lost: '):]}{changed}"
+    at = st.get("lost_at")
+    if not at:
+        return None
+    now = time.time() if now is None else now
+    when = time.strftime("%m-%d %H:%M", time.localtime(float(at)))
+    if st.get("lost_put_back") and now - float(at) < 7 * 86400:
+        return (f"something other than TokenSaver removed its entries from settings.json{changed}; "
+                f"the watchdog put them back {when}. Sessions started before then went straight to Anthropic")
+    return None
+
+
+def lost_notice() -> str | None:
+    """`lost_line` the first time it is asked for a given loss (any `tokensaver` command)."""
+    st = state()
+    line = lost_line(st)
+    key = st.get("lost_at") or st.get("at")
+    if not line or st.get("lost_noticed") == key:
+        return None
+    try:
+        _save_state(dict(st, lost_noticed=key))
+    except OSError:
+        pass
+    return line
+
+
 def overridden() -> list[str]:
     """Places that would win over our settings entry (doctor shows them)."""
     out = []
