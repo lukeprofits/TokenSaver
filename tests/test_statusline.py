@@ -86,6 +86,7 @@ class BadgeTest(unittest.TestCase):
         try:
             out = self.badge()
             self.assertIn("paused", out, "a pause must never look like '0% to save right now'")
+            self.assertRegex(out, r"paused (<1h|[0-9]+h)", "and it says how long is left")
             self.assertIn("\033[31m", out)
             self.assertNotIn("0%", out)
         finally:

@@ -2,8 +2,11 @@
 
 import tests  # noqa: F401  isolation first (tests/__init__.py): fake HOME, guarded commands
 
+import subprocess
+import sys
 import unittest
 import uuid
+from pathlib import Path
 from unittest import mock
 
 from tokensaver import config, proxy
@@ -61,10 +64,23 @@ class PauseTest(unittest.TestCase):
 
     def test_a_code_change_ends_it_and_starts_over(self):
         self.trip(T0)
-        with mock.patch.object(proxy, "_CODE_ID", "new-code"):
+        with mock.patch.object(proxy, "_CODE_ID", "new-code"), mock.patch.object(proxy, "_SERVING", True):
             self.assertEqual(proxy._global_off(T0 + 60), {})
             self.trip(T0 + 120)
             self.assertEqual(self.rung(), 0)
+
+    def test_only_the_proxy_ends_it_on_new_code(self):
+        # `tokensaver status` after a `git pull`, before the proxy restarts: new files on disk,
+        # old code running. Run in a separate process, as it really is.
+        self.trip(T0)
+        # The child inherits this test's fake HOME (importing `tests` there would make a new one).
+        child = ("from tokensaver import proxy; proxy._CODE_ID = 'files-changed'; "
+                 f"line = proxy.pause_line({T0 + 60}); assert line, 'pause gone'; "
+                 "assert 'tokensaver restart' in line, line; print('ok')")
+        out = subprocess.run([sys.executable, "-c", child], capture_output=True, text=True, timeout=60,
+                             cwd=str(Path(__file__).resolve().parent.parent))
+        self.assertEqual(out.stdout.strip(), "ok", out.stderr[-500:])
+        self.assertTrue(proxy._global_off(T0 + 120), "the running proxy must still be paused")
 
     def test_old_permanent_switch_reads_as_a_pause(self):
         config.set_section("fallback", {"global_off": True, "at": "2033-05-18T03:33:20Z", "why": "old"})
@@ -79,6 +95,19 @@ class PauseTest(unittest.TestCase):
         self.assertIn("--reset-fallback", line)
         self.assertIsNotNone(proxy.pause_notice(T0 + 3600))
         self.assertIsNone(proxy.pause_notice(T0 + 7200), "said once per pause")
+
+    def test_short_time_left_reads_under_1h(self):
+        self.trip(T0)
+        self.assertIn("under 1 h", proxy.pause_line(T0 + DAY - 600))
+        self.assertIn("2.5 days", proxy._left(2.5 * DAY))
+
+    def test_old_fallback_flags_are_pruned(self):
+        old, new = f"old-{self.tag}", f"new-{self.tag}"
+        proxy._fall_back(old, "test", now=T0 - 40 * DAY)
+        proxy._fall_back(new, "test", now=T0)
+        proxy._prune_fellback(T0)
+        self.assertFalse(proxy._fb_path(old).exists())
+        self.assertTrue(proxy._fb_path(new).exists())
 
     def test_reset_clears_sessions_too(self):
         gone = f"gone-{self.tag}"

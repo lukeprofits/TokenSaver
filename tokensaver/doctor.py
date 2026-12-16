@@ -91,14 +91,27 @@ def render(sessions: list[Session], cwd: Path | None = None) -> str:
         L.append("  model setting:      <not set> (Claude Code default)")
 
     window = merged.get("autoCompactWindow")
+    if isinstance(window, str) and window.strip().lower() == "auto":
+        window = None                     # the documented way to ask for Claude Code's own window
     from . import claude_settings as cs
-    found, source = cs.auto_compact_window(model if isinstance(model, str) else None)
-    if found is not None and source != f"autoCompactWindow in {cs.SETTINGS.name}":
-        L.append(f"  auto-compaction:    window {found:,} from {source} (wins over autoCompactWindow)")
+    # Per model actually used (the `model` setting is often an alias, which `modelSettings` keys
+    # are not): the env var, `/autocompact`'s per-model entries and managed settings can all
+    # override the top-level key, and only the full rule says which one wins.
+    used: dict[str, int] = {}
+    for s in sessions:
+        mid = cs.canonical_model(getattr(s, "primary_model", None))
+        if mid and cs.has_1m(mid):
+            used[mid] = used.get(mid, 0) + 1
+    from .cachettl import claude_version
+    version = claude_version()
+    shown = ".".join(map(str, version)) if version else "unknown"
+    old = version is not None and version < AUTO_400K_VERSION
+    for mid in sorted(used, key=used.get, reverse=True)[:4]:
+        at, source = cs.compacts_at(mid, cwd, auto=967_000 if old else 367_000)
+        if source == "Claude Code's auto setting":
+            source += f" in {shown}" if old else " from 2.1.334 (rolling out)"
+        L.append(f"  compacts {mid}: near {at // 1000}k ({source})")
     if window is None:
-        from .cachettl import claude_version
-        version = claude_version()
-        shown = ".".join(map(str, version)) if version else "unknown"
         if version is not None and version < AUTO_400K_VERSION:
             when = f"your Claude Code ({shown}) still compacts near 967k on 1M-context models"
         else:

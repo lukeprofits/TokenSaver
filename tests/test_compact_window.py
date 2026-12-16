@@ -41,22 +41,52 @@ class WindowTest(unittest.TestCase):
         self.assertEqual(cs.auto_compact_window("claude-opus-5-5"), (None, "auto"))
         self.assertEqual(cs.compacts_at("claude-opus-5-5")[0], 367_000)
 
-    def test_precedence(self):
+    def test_documented_precedence(self):
         self.write(self.user, {"autoCompactWindow": 500_000,
-                               "modelSettings": {"claude-opus-5-5": {"autoCompactWindow": "1M"}}})
-        self.assertEqual(cs.auto_compact_window("claude-opus-5-5")[0], 1_000_000, "the model's own wins")
-        self.assertEqual(cs.auto_compact_window("claude-sonnet-5-5")[0], 500_000, "others: global")
+                               "modelSettings": {"claude-opus-5-5": {"autoCompactWindow": 1_000_000}}})
+        self.assertEqual(cs.auto_compact_window("claude-opus-5-5")[0], 1_000_000,
+                         "in one file the model's own entry wins")
+        self.assertEqual(cs.auto_compact_window("claude-opus-5-5-20261007")[0], 1_000_000,
+                         "a dated id matches the canonical entry")
+        self.assertEqual(cs.auto_compact_window("claude-sonnet-5-5")[0], 500_000, "others: the top level")
         self.write(self.managed, {"autoCompactWindow": 300_000})
-        self.assertEqual(cs.auto_compact_window("claude-sonnet-5-5")[0], 300_000, "managed beats user")
-        self.write(self.user, {"env": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "200k"}})
-        self.assertEqual(cs.auto_compact_window("claude-sonnet-5-5")[0], 200_000,
-                         "an env var in any file beats every autoCompactWindow")
+        self.assertEqual(cs.auto_compact_window("claude-opus-5-5")[0], 300_000,
+                         "a higher file's top-level window beats a lower file's per-model one")
+        self.write(self.user, {"env": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "200k"},
+                               "modelSettings": {"claude-opus-5-5": {"autoCompactWindow": 1_000_000}}})
+        self.assertEqual(cs.auto_compact_window("claude-opus-5-5")[0], 200_000, "the env var beats every setting")
         os.environ["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = "900k"
-        self.assertEqual(cs.auto_compact_window("claude-sonnet-5-5"), (900_000, "CLAUDE_CODE_AUTO_COMPACT_WINDOW"))
+        self.assertEqual(cs.auto_compact_window("claude-opus-5-5"), (900_000, "CLAUDE_CODE_AUTO_COMPACT_WINDOW"))
+
+    def test_auto_is_set_and_stops_the_lookup(self):
+        self.write(self.user, {"autoCompactWindow": 500_000,
+                               "modelSettings": {"claude-opus-5-5": {"autoCompactWindow": "auto"}}})
+        window, source = cs.auto_compact_window("claude-opus-5-5")
+        self.assertIsNone(window)
+        self.assertIn("auto", source)
+
+    def test_project_settings_from_the_session_folder(self):
+        proj = Path(tempfile.mkdtemp())
+        (proj / ".claude").mkdir()
+        self.write(proj / ".claude" / "settings.json", {"autoCompactWindow": 1_000_000})
+        self.write(self.user, {"autoCompactWindow": 400_000})
+        self.assertEqual(cs.auto_compact_window("claude-opus-5-5", proj)[0], 1_000_000)
+        self.assertEqual(cs.auto_compact_window("claude-opus-5-5")[0], 400_000)
+
+    def test_sources_name_no_paths(self):
+        self.write(self.user, {"autoCompactWindow": 500_000})
+        source = cs.auto_compact_window("claude-opus-5-5")[1]
+        self.assertEqual(source, "autoCompactWindow in user settings")
 
     def test_compacts_below_the_window(self):
         self.write(self.user, {"autoCompactWindow": 1_000_000})
         self.assertEqual(cs.compacts_at("claude-opus-5-5")[0], 967_000)
+
+    def test_models_without_1m_are_left_out(self):
+        for mid in ("claude-opus-4-6", "claude-haiku-4-5-20251001", "opus", None):
+            self.assertIsNone(cs.compacts_at(mid)[0], mid)
+        for mid in ("claude-fable-5-2", "claude-sonnet-5", "claude-haiku-5-5", "claude-opus-4-7"):
+            self.assertTrue(cs.has_1m(mid), mid)
 
 
 def _row(at, source, n=3):

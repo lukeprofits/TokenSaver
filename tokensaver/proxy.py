@@ -1024,6 +1024,7 @@ PAUSE_RETRIP_S = 86400           # tripping again this soon after a pause ends: 
 PAUSE_CLEAN_S = 7 * 86400        # this long since the last pause ended: back to the first
 _WATCH: dict[str, dict] = {}
 _FELL_BACK: set[str] = set()
+_SERVING = False                 # this process is the proxy (set in `serve`)
 _FELL_BACK_AT: dict[str, float] = {}    # when each fell back, to honour a later reset
 
 
@@ -1041,17 +1042,21 @@ def _pause_of(st: dict) -> dict:
 
 
 def _global_off(now: float | None = None) -> dict:
-    """The pause in force now, or {}. A pause ends at its `until`, or when the code changed."""
+    """The pause in force now, or {}. A pause ends at its `until`, or when the code changed.
+    Only the serving proxy may decide the code changed: its `_CODE_ID` is the code that runs.
+    Another process (`tokensaver status`, doctor) reads the files on disk, which a `git pull` or
+    an edit changes before the proxy restarts, and it must not resume the old code."""
     now = time.time() if now is None else now
     st = config.section("fallback")
     p = _pause_of(st)
     if not p or p.get("ended"):
         return {}
-    if now < p["until"] and p.get("code") == _CODE_ID:
+    new_code = _SERVING and p.get("code") != _CODE_ID
+    if now < p["until"] and not new_code:
         return dict(p, why=p.get("why"))
     try:                       # first sight of its end: record it once
         p["ended"] = now
-        p["end_why"] = "the code changed" if p.get("code") != _CODE_ID else "its time was up"
+        p["end_why"] = "the code changed" if new_code else "its time was up"
         st.pop("global_off", None)
         st["pause"] = p
         config.set_section("fallback", st)
@@ -1086,9 +1091,18 @@ def pause_line(now: float | None = None) -> str | None:
     if not p:
         return None
     left = max(0, p["until"] - (time.time() if now is None else now))
-    when = f"{left / 3600:.0f} h" if left < 2 * 86400 else f"{left / 86400:.1f} days"
+    when = _left(left)
+    newer = ("" if _SERVING or p.get("code") == _CODE_ID else
+             " Newer TokenSaver code is on disk: `tokensaver restart` runs it and ends the pause.")
     return (f"TokenSaver is PAUSED (rewriting off, Claude works as plain Claude): {p.get('why')}. "
-            f"Resumes by itself in {when}, or now with `tokensaver proxy --reset-fallback`.")
+            f"Resumes by itself in {when}, or now with `tokensaver proxy --reset-fallback`.{newer}")
+
+
+def _left(s: float) -> str:
+    """A time left, short: "under 1 h", "5 h", "2.5 days"."""
+    if s < 3600:
+        return "under 1 h"
+    return f"{s / 3600:.0f} h" if s < 2 * 86400 else f"{s / 86400:.1f} days"
 
 
 def _watch(session: str | None, request_class: str | None, path: str,
@@ -2128,11 +2142,12 @@ class Handler(BaseHTTPRequestHandler):
             # Answered here, never relayed: the launcher asks this before
             # routing Claude Code through us, so it must not depend on the API.
             from . import __version__
+            paused = _global_off()
             payload = json.dumps({"ok": True, "rewrite": REWRITE or "off",
                                   "bg_compact": BG_COMPACT, "audit": audit.status(),
                                   "thinking_rate": {str(m): {"value": round(c["value"], 4), "why": c["why"]}
                                                     for m, c in list(_SIG.items()) if m},
-                                  "fallback": bool(_global_off()), "paused_until": _global_off().get("until"),
+                                  "fallback": bool(paused), "paused_until": paused.get("until"),
                                   "version": __version__,
                                   "pid": os.getpid(), "started": _STARTED,
                                   "inflight": _INFLIGHT[0], "code": _CODE_ID, "estimate": True,
@@ -2518,7 +2533,30 @@ def _maybe_prune() -> None:
                              index=False)
         except Exception:
             pass
+        _prune_fellback(now)
     threading.Thread(target=run, daemon=True).start()
+
+
+FELLBACK_KEEP_S = 30 * 86400
+
+
+def _prune_fellback(now: float) -> int:
+    """Delete session fallback flags older than FELLBACK_KEEP_S (Claude Code keeps transcripts
+    30 days by default). A session resumed after that is rewritten again, and counts again
+    only if it fails again. Never raises."""
+    gone = 0
+    try:
+        for p in (vault.VAULT_DIR / "proxy_state").glob("*.fellback.json"):
+            try:
+                at = json.loads(p.read_text()).get("at", 0)
+            except (OSError, ValueError):
+                at = 0
+            if now - at > FELLBACK_KEEP_S:
+                p.unlink(missing_ok=True)
+                gone += 1
+    except OSError:
+        pass
+    return gone
 
 
 _INFLIGHT = [0]
@@ -2558,8 +2596,9 @@ def serve(port: int = PORT, upstream: str = UPSTREAM, service: bool = False) -> 
     retried quietly instead of crashing (a crash loop is worse than waiting),
     and SIGTERM lets in-flight requests finish before exiting, so a restart
     never cuts a turn off mid-stream."""
-    global UPSTREAM
+    global UPSTREAM, _SERVING
     UPSTREAM = upstream
+    _SERVING = True
     if service:
         _rotate_log()
     logged = False

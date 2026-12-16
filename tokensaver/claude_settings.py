@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -74,44 +75,110 @@ def parse_window(value) -> int | None:
     return int(n) if n > 0 else None
 
 
-def auto_compact_window(model: str | None = None) -> tuple[int | None, str]:
-    """Claude Code's auto-compact window for `model` and where it came from; (None, "auto")
-    when nothing is set (Claude Code's own per-model choice). Read like
-    `keepalive.idle_compact_at`: the user's and managed settings with their `env` blocks
-    (managed last, so it wins), and this process's environment first of all. A project's own
-    settings and the shell Claude Code was started from are not visible here.
+_DATED = re.compile(r"-\d{8}$")
+_VERSION = re.compile(r"claude-(opus|sonnet|haiku|fable|mythos)-(\d+)(?:-(\d+))?")
 
-    Precedence, highest first: the environment variable (this process, then a settings `env`
-    block), the model's own window (`modelSettings`, which `/autocompact` writes), then the
-    global `autoCompactWindow`. Within each, managed settings beat the user's."""
-    tiers: dict[str, tuple[int, str]] = {}
-    for path in [SETTINGS] + managed_paths():            # later files overwrite: managed wins
-        data = read_json(path) or {}
-        env = data.get("env") if isinstance(data.get("env"), dict) else {}
+
+def canonical_model(model: str | None) -> str | None:
+    """The name Claude Code keys `modelSettings` by: `claude-opus-5-5` for
+    `claude-opus-5-5-20261007`, `claude-opus-5-5[1m]` or a provider id containing it. An alias
+    (`opus`) is None: which model it means is Claude Code's choice and changes over time."""
+    m = _VERSION.search((model or "").lower().replace("[1m]", ""))
+    if not m:
+        return None
+    return f"claude-{m.group(1)}-{m.group(2)}" + (f"-{m.group(3)}" if m.group(3) else "")
+
+
+def has_1m(model: str | None) -> bool:
+    """A model Claude Code runs with the 1M window by default (docs, model-config: the Fable
+    models, Sonnet 5 and later, Haiku 5.5, Opus 4.7 and later). Mythos is treated like Fable."""
+    m = _VERSION.search((model or "").lower())
+    if not m:
+        return False
+    fam, major, minor = m.group(1), int(m.group(2)), int(m.group(3) or 0)
+    if fam in ("fable", "mythos"):
+        return True
+    if fam == "sonnet":
+        return major >= 5
+    if fam == "haiku":
+        return (major, minor) >= (5, 5)
+    return (major, minor) >= (4, 7)
+
+
+def settings_files(cwd: str | Path | None = None) -> list[Path]:
+    """Claude Code's settings files, lowest precedence first: user, project shared, project
+    local, managed (docs, settings precedence; command-line flags sit between local and managed
+    and are not visible here)."""
+    files = [SETTINGS, CONFIG_DIR / "settings.local.json"]
+    if cwd:
+        files += [Path(cwd) / ".claude" / "settings.json", Path(cwd) / ".claude" / "settings.local.json"]
+    return files + managed_paths()
+
+
+def _scope(path: Path) -> str:
+    """Which settings file, without its path (benchmark files are shared; no home folders)."""
+    if path in managed_paths():
+        return "managed settings"
+    local = path.name == "settings.local.json"
+    if path == SETTINGS or path.parent in (CONFIG_DIR, SETTINGS.parent):
+        return "user settings" + (" (local)" if local else "")
+    return "project settings" + (" (local)" if local else "")
+
+
+def _window_value(raw) -> tuple[bool, int | None]:
+    """(is set, tokens). "auto" is set and means Claude Code's own window (None)."""
+    if isinstance(raw, str) and raw.strip().lower() == "auto":
+        return True, None
+    n = parse_window(raw)
+    return (n is not None), n
+
+
+def auto_compact_window(model: str | None = None, cwd: str | Path | None = None) -> tuple[int | None, str]:
+    """Claude Code's auto-compact window for `model` (tokens, None for its own 'auto') and where
+    it came from, following the docs (settings-reference `modelSettings` and
+    `autoCompactWindow`; model-config "Set the auto-compact window"):
+    1. `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (this process's environment, else the highest settings
+       file's `env` block that sets it) beats every setting;
+    2. otherwise the highest-precedence file that sets the model's own entry
+       (`modelSettings[<canonical name>].autoCompactWindow`, which `/autocompact` writes) or the
+       top-level `autoCompactWindow` decides, and within that file the model's entry wins.
+    Not visible here: the `--autocompact` flag and the environment of the shell Claude Code was
+    started from (unless it is this one)."""
+    key = canonical_model(model)
+    files = [(p, read_json(p) or {}) for p in settings_files(cwd)]
+    env = os.environ.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
+    src = "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
+    if env is None:
+        for path, data in reversed(files):
+            e = data.get("env") if isinstance(data.get("env"), dict) else {}
+            if "CLAUDE_CODE_AUTO_COMPACT_WINDOW" in e:
+                env, src = e["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], f"CLAUDE_CODE_AUTO_COMPACT_WINDOW in {_scope(path)}"
+                break
+    if env is not None:
+        is_set, n = _window_value(env)
+        if is_set:
+            return n, src
+    for path, data in reversed(files):
         per = data.get("modelSettings") if isinstance(data.get("modelSettings"), dict) else {}
-        own = per.get(model) if model and isinstance(per.get(model), dict) else {}
-        for tier, value, where in (
-                ("env", parse_window(env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW")),
-                 f"CLAUDE_CODE_AUTO_COMPACT_WINDOW in {path.name}"),
-                ("model", parse_window(own.get("autoCompactWindow")), f"{model} in {path.name}"),
-                ("global", parse_window(data.get("autoCompactWindow")), f"autoCompactWindow in {path.name}")):
-            if value:
-                tiers[tier] = (value, where)
-    process = parse_window(os.environ.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"))
-    if process:
-        tiers["env"] = (process, "CLAUDE_CODE_AUTO_COMPACT_WINDOW")
-    for tier in ("env", "model", "global"):
-        if tier in tiers:
-            return tiers[tier]
+        own = per.get(key) if key and isinstance(per.get(key), dict) else {}
+        for raw, where in ((own.get("autoCompactWindow"), f"modelSettings {key} in {_scope(path)}"),
+                           (data.get("autoCompactWindow"), f"autoCompactWindow in {_scope(path)}")):
+            is_set, n = _window_value(raw)
+            if is_set:
+                return n, where if n else f"'auto' ({where})"
     return None, "auto"
 
 
-def compacts_at(model: str | None = None, auto: int = 367_000) -> tuple[int, str]:
-    """The context size Claude Code compacts at for `model`: the window less
-    COMPACT_BELOW_WINDOW, or `auto` (Claude Code 2.1.334's 'auto' on 1M models) if unset."""
-    window, source = auto_compact_window(model)
+def compacts_at(model: str | None = None, cwd: str | Path | None = None,
+                auto: int = 367_000) -> tuple[int | None, str]:
+    """The context size Claude Code compacts `model` at: the window less COMPACT_BELOW_WINDOW, or
+    `auto` (2.1.334's 'auto' on 1M models) when nothing is set. None for a model without a 1M
+    window: the 400K change does not apply to it."""
+    if not has_1m(model):
+        return None, "not a 1M-context model"
+    window, source = auto_compact_window(model, cwd)
     if window is None:
-        return auto, "Claude Code's auto setting"
+        return auto, "Claude Code's auto setting" if source == "auto" else source
     return max(window - COMPACT_BELOW_WINDOW, 1), f"your setting {window:,} ({source})"
 
 

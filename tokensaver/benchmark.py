@@ -1110,8 +1110,11 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
                      for k in kept_warm if k not in rebuilt)
     # Requests past the size Claude Code 2.1.334+ compacts at (its 'auto' window on 1M models):
     # those sessions no longer grow this big, so this share of the saving may not recur.
-    compact_at, compact_src = claude_settings.compacts_at(model, AUTO_COMPACT_AT)
-    big_k = {k for k, s in enumerate(plain) if s > compact_at}
+    # The user's own window (their settings now, the session's project folder); None for a model
+    # without a 1M window, which the change does not touch.
+    compact_at, compact_src = claude_settings.compacts_at(model, getattr(d.session, "cwd", None),
+                                                          AUTO_COMPACT_AT)
+    big_k = {k for k, s in enumerate(plain) if s > compact_at} if compact_at else set()
     model_parts: dict[str, int] = {}
     price([r.context for r in reqs], set(), parts=model_parts)      # what was billed, as modelled
     return {"requests": len(reqs), "model": model, "breaks": breaks, "counted": len(removed_at),
@@ -1131,10 +1134,11 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
             "ours_cost_factor_hi": round(price(ours_hi, rebuilt, kept_warm, bump_events, ours_ttls), 4),
             # plain Claude Code with only the cache lifetime changed: that part of the saving
             "plain_cost_ours_ttl": round(price(plain, set(), t=ours_ttls), 4),
-            "over_auto_compact": {"requests": len(big_k), "at": compact_at, "source": compact_src,
-                                  "plain_cost": round(price(plain, set(), only=big_k), 4),
-                                  "ours_cost": round(price(ours, rebuilt, kept_warm, bump_events,
-                                                           ours_ttls, only=big_k), 4)},
+            "over_auto_compact": ({"requests": len(big_k), "at": compact_at, "source": compact_src,
+                                   "plain_cost": round(price(plain, set(), only=big_k), 4),
+                                   "ours_cost": round(price(ours, rebuilt, kept_warm, bump_events,
+                                                            ours_ttls, only=big_k), 4)}
+                                  if compact_at else None),
             "keepalive_bumps": sum(n for _, n in bump_events), "keepalive_kept": len(kept_warm),
             "keepalive_cost": round(bump_cost, 4), "keepalive_saved": round(kept_saved, 4),
             "thinking_chars_removed": sum(sig_rem), "real_cost": round(real, 4),

@@ -12,8 +12,8 @@
 #   ⚡18%       green   the same, and nothing left that waiting would improve
 #   ⚡          default healthy, no estimate for this session yet
 #   ⚡0%        default rewriting is off in the proxy's settings (nothing saved)
-#   ⚡paused    red     the automatic safety pause (it ends by itself; `tokensaver status`
-#                       says why and when)
+#   ⚡paused 5h red     the automatic safety pause and the time left (it ends by itself;
+#                       `tokensaver status` says why)
 #   ⚡down      red     proxy not answering for 20 s (a shorter miss shows ⚡)
 # (Shown with a space after the ⚡: terminals and status-line renderers disagree on its
 # width, 1 or 2 columns, and a redraw then drew the next character twice: "⚡62%" read
@@ -68,7 +68,16 @@ case "${ANTHROPIC_BASE_URL:-}" in
         badge="⚡"                     # not answering yet: say nothing alarming
       fi
     elif printf '%s' "$h" | grep -q '"fallback": true'; then
-      badge="\033[31m⚡ paused\033[0m"   # automatic pause: `tokensaver status` says why and until when
+      # automatic pause: `tokensaver status` says why. Time left, short: "paused 5h" / "paused 3d".
+      until=$(printf '%s' "$h" | sed -n 's/.*"paused_until"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' | head -1)
+      left=""
+      if [ -n "$until" ]; then
+        s=$(( until - now ))
+        if [ "$s" -lt 3600 ]; then left=" <1h"
+        elif [ "$s" -lt 172800 ]; then left=" $(( s / 3600 ))h"
+        else left=" $(( s / 86400 ))d"; fi
+      fi
+      badge="\033[31m⚡ paused${left}\033[0m"
     elif printf '%s' "$h" | grep -q '"rewrite": "off"'; then
       badge="⚡ 0%"
     else
