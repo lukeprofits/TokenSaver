@@ -131,7 +131,10 @@ def _toggle(cmd: str) -> int:
         print("The proxy is not answering, so TokenSaver stays off (see `tokensaver doctor`).")
         return 1
     print(routing.enable("on: turned on by the user"))
-    print("New Claude Code sessions go through TokenSaver again; sessions already open pick it up too.")
+    # Claude Code reads settings.json `env` when a session starts (2.1.287: an open session never
+    # re-reads it), the same reason `off` says open sessions keep using TokenSaver.
+    print("New Claude Code sessions go through TokenSaver again. Sessions already open keep going "
+          "straight to Anthropic until you restart them.")
     return 0
 
 
