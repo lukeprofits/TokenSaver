@@ -736,7 +736,7 @@ def _drop_stale_pending(st: dict, messages: list) -> bool:
     grew = prev_n is not None and n >= prev_n and prev_start == start
     if isinstance(cut, int) and cut < n and grew:
         return False
-    if isinstance(cut, int) and 0 < cut < n and background.fingerprint(messages[:cut]) == pending.get("prefix_fp"):
+    if isinstance(cut, int) and 0 < cut < n and background.prefix_matches(messages, pending):
         if prev_n is not None and n < prev_n:                       # rewound, still matches
             pending["total_tokens"] = min(int(pending.get("total_tokens") or 0) or 10 ** 12,
                                           background.size_tokens(messages))
@@ -1352,25 +1352,8 @@ AUX_EXTRA_MAX = 4      # main history + the reply it got + an instruction, with 
 SIDE_CLASSES = {"auxiliary", "compaction"}
 
 
-def _canon(x):
-    """A message in a form that ignores two differences that change no content:
-    - cache_control markers: Claude Code moves its breakpoint between requests
-      (measured: the only difference between a real prompt-suggestion request
-      and the main history before it), and a marker says where to cache, not
-      what the content is;
-    - string content vs one text block: Claude Code sends the newest message
-      as `[{"type": "text", "text": s, "cache_control": ...}]` in the main
-      request but as the plain string `s` in a recap or suggestion. Measured
-      in the first real trial: 3 of 6 side requests in a day failed to match on
-      this alone, and each wrote its own 455-560K-token cache ($3.5-4.4)."""
-    if isinstance(x, dict):
-        out = {k: _canon(v) for k, v in x.items() if k != "cache_control"}
-        if isinstance(out.get("content"), str) and "role" in out:
-            out["content"] = [{"type": "text", "text": out["content"]}]
-        return out
-    if isinstance(x, list):
-        return [_canon(v) for v in x]
-    return x
+# Lives in background (prepared trims match on it too); same function, kept under this name.
+_canon = background.canonical
 
 
 def _follows_main(session: str | None, messages: list) -> bool:

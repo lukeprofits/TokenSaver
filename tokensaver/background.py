@@ -180,6 +180,52 @@ def fingerprint(messages: list) -> str:
                           .encode()).hexdigest()[:24]
 
 
+def canonical(x):
+    """A message in a form that ignores two differences that change no content:
+    - cache_control markers: Claude Code moves its breakpoint between requests
+      (measured: the only difference between a real prompt-suggestion request
+      and the main history before it), and a marker says where to cache, not
+      what the content is;
+    - string content vs one text block: Claude Code sends the newest message
+      as `[{"type": "text", "text": s, "cache_control": ...}]` in the main
+      request but as the plain string `s` in a recap or suggestion. Measured
+      in the first real trial: 3 of 6 side requests in a day failed to match on
+      this alone, and each wrote its own 455-560K-token cache ($3.5-4.4)."""
+    if isinstance(x, dict):
+        out = {k: canonical(v) for k, v in x.items() if k != "cache_control"}
+        if isinstance(out.get("content"), str) and "role" in out:
+            out["content"] = [{"type": "text", "text": out["content"]}]
+        return out
+    if isinstance(x, list):
+        return [canonical(v) for v in x]
+    return x
+
+
+def content_fingerprint(messages: list) -> str:
+    return fingerprint(canonical(messages))
+
+
+def prefix_matches(messages: list, prepared: dict) -> bool:
+    """`messages[:cut]` is the old part this trim was prepared from.
+
+    Exact bytes, or the same content: Claude Code moves its cache markers to the newest
+    messages on every request and sends an older user message as a plain string, so the
+    last old message's bytes change from one request to the next while its content stays.
+    The trim replaces the whole old part, so neither difference reaches what is sent.
+    Found 2026-12-16: when the kept tail is one or two huge messages (an image, giant
+    pastes), the cut falls next to the marked messages and the raw check failed at every
+    break (18 times in one coworker session, 8 here). Trims prepared before this carry no
+    content fingerprint and match on bytes only, as before."""
+    cut = prepared.get("cut")
+    if not isinstance(cut, int) or cut <= 0 or cut > len(messages):
+        return False
+    old = messages[:cut]
+    if fingerprint(old) == prepared.get("prefix_fp"):
+        return True
+    want = prepared.get("prefix_fp_content")
+    return bool(want) and content_fingerprint(old) == want
+
+
 def _items(message: dict) -> list:
     c = message.get("content")
     return c if isinstance(c, list) else [{"type": "text", "text": c}] if isinstance(c, str) else []
@@ -640,7 +686,8 @@ def _extract(messages: list, cut: int, prune: set[int] | None = None, shrink=Non
                                    drop_routine=True, skip=skip, shrink=shrink, pastes=pk))
         return f"{part}\n\n## Identifiers from the earlier part\n\n{idx[:12_000]}"
     carried = tool_changes(old)
-    result = {"cut": cut, "prefix_fp": fingerprint(old), "text": text, "mode": "extract",
+    result = {"cut": cut, "prefix_fp": fingerprint(old), "prefix_fp_content": content_fingerprint(old),
+              "text": text, "mode": "extract",
               "old_tokens": size_tokens(old),
               "new_tokens": len(text) // CHARS_PER_TOKEN
               + (size_tokens([{"role": "system", "content": carried}]) if carried else 0),
@@ -692,7 +739,7 @@ def apply(messages: list, prepared: dict) -> list | None:
     cut = prepared.get("cut")
     if not isinstance(cut, int) or cut <= 0 or cut >= len(messages):
         return None
-    if fingerprint(messages[:cut]) != prepared.get("prefix_fp"):
+    if not prefix_matches(messages, prepared):
         return None
     first = dict(messages[cut])
     if not _is_turn_start(first):
