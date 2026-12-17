@@ -94,27 +94,6 @@ class ReplayTrimsTest(unittest.TestCase):
                 self.assertGreater(t["value"], 0, "free on an expired cache")
 
 
-class CostSplitTest(unittest.TestCase):
-    def test_billed_and_modelled_tokens(self):
-        with mock.patch("tokensaver.keepalive.idle_compact_at", return_value=None):
-            r = benchmark.replay(_session({30: 20}), COUNT, 8, 900, 70, 0.264)
-        n = r["requests"]
-        self.assertEqual(r["real_tokens"], {"input": 2 * n, "read": 200_000 * n, "write_5m": 0,
-                                            "write_1h": 100 * n, "output": 10 * n})
-        m = r["model_tokens"]
-        self.assertEqual(m["read"] + m["write"], (2 + 200_000 + 100) * n, "every billed token, split")
-        self.assertGreater(m["read"], m["write"])
-
-    def test_line(self):
-        rows = [{"real_tokens": {"input": 3_000_000, "read": 90_000_000, "write_1h": 5_000_000, "write_5m": 0,
-                                 "output": 1_000_000},
-                 "model_tokens": {"read": 88_000_000, "write": 10_000_000}}]
-        self.assertEqual(benchmark.cost_split_line(rows),
-                         ["   billed: 90.0M read, 5.0M written, 3.0M uncached input, 1.0M output; "
-                          "modelled: 88.0M read, 10.0M written"])
-        self.assertEqual(benchmark.cost_split_line([{}]), [])
-
-
 class TrimsLinesTest(unittest.TestCase):
     def row(self, *trims, no_trim=None):
         return {"trims": list(trims), "no_trim": no_trim or {}}
@@ -205,32 +184,25 @@ class MachineStateTest(unittest.TestCase):
         self.assertEqual(lines[0], " TokenSaver here: proxy code a (older than the code on disk: restart); "
                                    "live measurement (audit): OFF until the proxy restarts (count_tokens "
                                    "returned 401): `tokensaver restart`; safety pause off")
-        self.assertEqual(lines[1], "   live bill: last 7 days $90.00 vs $100.00 plain (10.0% saved, 600 requests)")
-
-    def test_cost_by_model(self):
-        rows = [{"model": "claude-opus-5-5", "plain_cost": 10.0, "real_cost": 9.0},
-                {"model": "claude-sonnet-5-5", "plain_cost": 2.0, "real_cost": 2.0}]
-        self.assertEqual(benchmark.cost_by_model_line(rows),
-                         ["   by model: opus 5.5 $10.00 vs $9.00 (1), sonnet 5.5 $2.00 vs $2.00 (1)"])
-        self.assertEqual(benchmark.cost_by_model_line(rows[:1]), [])
+        # the live bill is the same accounting as the sessions' lines: in the result file only
+        self.assertEqual(len(lines), 1)
 
 
 class TooEarlyTest(unittest.TestCase):
     """A few live requests print no live percent (an install evening read as -17.8%)."""
 
     def test_measured_line(self):
-        row = {"through_tokensaver": True, "plain_cost": 4.0, "real_cost": 5.0, "ours_cost": 3.0,
-               "billed_model_cost": 5.0, "live": {"requests": 21}}
-        self.assertIn("too early to judge: 21 requests", benchmark.measured_line([row]))
+        row = {"through_tokensaver": True, "plain_cost": 4.0, "ours_cost": 5.0, "today_cost": 3.0,
+               "actual_source": "billed", "live": {"requests": 21}}
+        self.assertIn("too early to judge: 21 requests", benchmark.measured_line([row])[0])
         row["live"]["requests"] = benchmark.LIVE_MIN_REQUESTS
-        self.assertIn("-25.0% cheaper as it ran", benchmark.measured_line([row]))
-
-    def test_machine_line(self):
-        bill = {"requests": 39, "real": 5.63, "plain": 4.78}
-        st = {"proxy": None, "bill": {"all": bill, "last_7_days": bill}}
-        line = benchmark.machine_line(st)[1]
-        self.assertIn("too early to judge: 39 requests", line)
-        self.assertNotIn("%", line)
+        first, today = benchmark.measured_line([row])
+        self.assertIn("-25.0% cheaper (billed $5.00 vs ~$4.00", first)
+        self.assertIn("not shown (no replay", today)
+        row["replay_check"] = {"samples": 9, "sent_tokens": 1000, "bias": 0.01, "abs": 0.02}
+        self.assertIn("25.0% cheaper (replay checked", benchmark.measured_line([row])[1])
+        row["replay_check"]["bias"] = 0.05
+        self.assertIn("missed what was sent by +5.0%", benchmark.measured_line([row])[1])
 
 
 if __name__ == "__main__":

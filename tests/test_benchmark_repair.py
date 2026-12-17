@@ -312,13 +312,14 @@ class KeepAliveReplayTest(unittest.TestCase):
         for i in range(60):
             t += 90 * 60 if i == 30 else 60                      # a 90-minute break in the middle
             stamp = _t.strftime("%Y-%m-%dT%H:%M:%SZ", _t.gmtime(t))
+            rd, w = (0, 200_100) if i == 30 else (200_000, 100)  # as billed: the break expired the cache
             rows.append({"type": "user", "timestamp": stamp, "message": {"role": "user", "content": f"step {i}"}})
             rows.append({"type": "assistant", "timestamp": stamp, "message": {
                 "id": f"m{i}", "role": "assistant", "model": "claude-opus-5-5",
                 "content": [{"type": "text", "text": f"done {i}"}],
-                "usage": {"input_tokens": 2, "cache_read_input_tokens": 200_000, "output_tokens": 10,
-                          "cache_creation_input_tokens": 100,
-                          "cache_creation": {"ephemeral_1h_input_tokens": 100}}}})
+                "usage": {"input_tokens": 2, "cache_read_input_tokens": rd, "output_tokens": 10,
+                          "cache_creation_input_tokens": w,
+                          "cache_creation": {"ephemeral_1h_input_tokens": w}}}})
         path = d / "s.jsonl"
         path.write_text("\n".join(json.dumps(r) for r in rows))
         sess = SimpleNamespace(path=path, primary_model="claude-opus-5-5")
@@ -377,8 +378,9 @@ class ThroughTokenSaverTest(unittest.TestCase):
         self.assertAlmostEqual(ts["floor_tokens"], FIXED // 2 + 2, delta=5, msg="the fixed part, measured")
         self.assertAlmostEqual(ts["plain_tokens"], plain["plain_tokens"], delta=200,
                                msg="rebuilt sizes match the billed ones when nothing was trimmed")
-        line = benchmark.measured_line([ts])
-        self.assertIn("already went through TokenSaver", line)
+        line = benchmark.measured_line([ts])[0]
+        self.assertIn("went through TokenSaver", line)
+        self.assertIn("rebuilt from the transcripts", line, "no proxy record in a fresh vault")
 
     def test_trimmed_usage_does_not_lower_the_plain_baseline(self):
         import time as _t

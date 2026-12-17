@@ -407,7 +407,7 @@ def low_signature_factor(model: str | None) -> float:
     """The LOWEST rate measured for this model on this machine (else the default), for
     crediting TokenSaver with thinking it removed: a saving claim errs low. Measured
     2026-11-05: Opus 5.5 0.110-0.125 on sent requests while the default (used until 10
-    measurements exist) is 0.264. Cached 1 h."""
+    measurements exist) was 0.264 then (0.130 since 2026-12-17). Cached 1 h."""
     hit = _LOW_CACHE.get(model)
     if hit and time.time() - hit[1] < 3600:
         return hit[0]

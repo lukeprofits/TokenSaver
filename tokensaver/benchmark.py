@@ -704,11 +704,11 @@ def thinking_factors(sessions: list, count: Counter, per_model: int = 4) -> dict
                           "how": f"measured on this machine: {len(good)} rebuilt requests"}
         else:
             out[model] = {"value": DEFAULT_SIG_FACTOR, "source": "fallback", "n": 0,
-                          "how": "fallback: TokenSaver's reference value; not measurable here"}
+                          "how": "fallback: TokenSaver's default (Opus 5.5, measured on one machine); not measurable here"}
     for model, whys in tried.items():
         if whys and out.get(model, {}).get("source") != "sent":
             fa = out.setdefault(model, {"value": DEFAULT_SIG_FACTOR, "source": "fallback", "n": 0,
-                                        "how": "fallback: TokenSaver's reference value"})
+                                        "how": "fallback: TokenSaver's default (Opus 5.5, measured on one machine)"})
             fa["how"] += f"; {len(whys)} sent request(s) tried: " + "; ".join(sorted(set(whys)))
     return out
 
@@ -804,11 +804,14 @@ def pastes_lines(rows: list[dict], with_pastes: dict, scans: dict) -> list[str]:
     out = [f" giant pastes (200+ lines of logs or data): {q} in {sum(1 for x in scans.values() if x['qualifying'])} "
            f"sessions" + (f"; left alone: {alone}" if alone else "")]
     if pairs:
+        # today's version with and without the setting (for a session through TokenSaver,
+        # `ours_cost` is its bill, which the setting cannot change)
+        today = lambda r: r.get("today_cost", r["ours_cost"])
         plain = sum(a["plain_cost"] for a, _ in pairs)
-        off, on = sum(a["ours_cost"] for a, _ in pairs), sum(b["ours_cost"] for _, b in pairs)
+        off, on = sum(today(a) for a, _ in pairs), sum(today(b) for _, b in pairs)
         n_off, n_on = sum(a["compactions"] for a, _ in pairs), sum(b["compactions"] for _, b in pairs)
         total_plain = sum(r["plain_cost"] for r in by.values())
-        total_off = sum(r["ours_cost"] for r in by.values())
+        total_off = sum(today(r) for r in by.values())
         out.append(f"   cutting them in trims (`bg_trim_pastes`, off by default): those sessions "
                    f"{_pct(off, plain):.1f}% -> {_pct(on, plain):.1f}% cheaper, all sessions "
                    f"{_pct(total_off, total_plain):.1f}% -> {_pct(total_off - off + on, total_plain):.1f}% "
@@ -896,7 +899,6 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
     ttls = cachettl.per_request(reqs)
     ours_ttls = [main_ttl] * len(reqs) if main_ttl else ttls
     expired = lambda k, gap, t=ttls: k > 0 and gap > cachettl.seconds(t[k - 1])
-    shared = cachettl.shared_prefix(reqs)      # still read at a miss (system prompt, tools)
     removed_at: dict[int, int] = {}
     sig_at: dict[int, int] = {}    # thinking signature chars TokenSaver removed (priced by `factor`)
     epochs: list[int] = []
@@ -912,6 +914,29 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
     # small every-message passes: before the session's first break (no compaction yet), as
     # its real size minus the count of the same messages rewritten that way.
     through = bool(getattr(d, "through_ts", False))
+    # What the live proxy billed for this session (`bill.compute`, the one accounting core),
+    # and per transcript request, the vault row it matches (by usage): the trim live had in
+    # force there and whether live rewrote its cache.
+    live_bill = None
+    live_at: list = [None] * len(reqs)
+    if through:
+        try:
+            from . import bill
+            live_bill = bill.compute(session_prefix=d.session.path.stem).sessions.get(d.session.path.stem)
+        except Exception:
+            live_bill = None
+        if live_bill:
+            by_usage: dict = {}
+            for row in live_bill.get("main") or []:
+                by_usage.setdefault(row["usage"], []).append(row)
+            for k, r in enumerate(reqs):
+                hits = by_usage.get((r.read, r.write, r.out))
+                if hits:
+                    live_at[k] = hits.pop(0)
+    pin, pin_epoch = None, 0             # the replay pinned to the trims live really applied
+    pin_at: dict[int, int] = {}
+    pin_epochs: list = []
+    counted_ours: dict[int, int] = {}   # the replay's own count at each sampled request
     plain_at: dict[int, int] = {}
     floor_samples: list[int] = []
     first_break = next((k for k in range(1, len(reqs))
@@ -922,6 +947,8 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
         if a is None or b is None:
             return None
         sig = bg._signature_chars(hist) - bg._signature_chars(ours)
+        if k is not None:
+            counted_ours[k] = b + round(factor * bg._signature_chars(ours))
         if through and k is not None:
             plain_at[k] = a + round(factor * bg._signature_chars(hist))
             if k < first_break:
@@ -1047,23 +1074,47 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
                 sample = False
             if sample or needed:
                 ours = passes.rewrite_messages(bg.apply(hist, applied) if applied else hist, aliases="off", exclude=exclude)
+            if live_bill:
+                # The same history with the trim live really had in force here (none where the
+                # proxy did not see the request): the replay of what ran, to check the replay
+                # against the bill and to measure today's code against it.
+                c = (live_at[k] or {}).get("cut")
+                if not isinstance(c, int) or not 0 < c < len(hist):
+                    if pin is not None:
+                        pin, pin_epoch = None, pin_epoch + 1
+                elif pin is None or pin["cut"] != c or bg.apply(hist, pin) is None:
+                    made = bg._extract(hist, c)[0]
+                    pin = dict(made, tail_end=len(hist)) if made else None
+                    if pin is not None and bg.apply(hist, pin) is None:
+                        pin = None
+                    pin_epoch += 1
         epochs.append(epoch)
+        pin_epochs.append((entry[2], pin_epoch))
         if ours is not None:
             g = removed(hist, ours, k)
             if g is not None:
                 removed_at[k], sig_at[k] = g
             else:
                 failed += 1
+            if live_bill and live_at[k] is not None and g is not None:
+                pinned = passes.rewrite_messages(bg.apply(hist, pin) if pin else hist, aliases="off", exclude=exclude)
+                if pinned == ours:
+                    pin_at[k] = counted_ours[k]
+                else:
+                    n = count(model, pinned)
+                    if n is not None:
+                        pin_at[k] = n + round(factor * bg._signature_chars(pinned))
 
-    def fill(at: dict[int, int]) -> list[int]:
+    def fill(at: dict[int, int], eps: list | None = None) -> list[int]:
         """One value per request: counted ones as is, the rest interpolated within the epoch."""
+        eps = epochs if eps is None else eps
         vals = []
-        for k, ep in enumerate(epochs):
+        for k, ep in enumerate(eps):
             if k in at:
                 vals.append(at[k])
                 continue
-            before = [j for j in at if j < k and epochs[j] == ep]
-            after = [j for j in at if j > k and epochs[j] == ep]
+            before = [j for j in at if j < k and eps[j] == ep]
+            after = [j for j in at if j > k and eps[j] == ep]
             if before and after:
                 a, b = max(before), min(after)
                 vals.append(round(at[a] + (at[b] - at[a]) * (k - a) / (b - a)))
@@ -1120,28 +1171,6 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
         if n:
             bump_events.append((last, n))
 
-    def price(sizes, rebuilt, warm=frozenset(), bumps=(), t=ttls, parts=None, only=None) -> float:
-        """`only`: request indexes to count (all when None); the cache walk still sees every one."""
-        cost, prev = 0.0, None
-        for k, (r, size, p) in enumerate(zip(reqs, sizes, prices)):
-            gap = sim._ts(r.timestamp) - sim._ts(reqs[k - 1].timestamp) if k else 0
-            # A session's first request reads what it really read (a resumed session finds its
-            # earlier cache); a miss or a trim's rewrite still reads the part shared across sessions.
-            if prev is None:
-                hit = min(r.read, size)
-            elif (expired(k, gap, t) and k not in warm) or k in rebuilt:
-                hit = min(shared, size)
-            else:
-                hit = min(prev, size)
-            if only is None or k in only:
-                cost += (hit * p.read + (size - hit) * cachettl.write_price(p, t[k]) + r.out * p.out) / 1e6
-            if parts is not None:              # the model's token split, to set beside the real one
-                parts["read"] = parts.get("read", 0) + hit
-                parts["write"] = parts.get("write", 0) + size - hit
-            prev = size
-        # a bump reads the context its session had then
-        return cost + sum(n * sizes[i] * prices[i].read / 1e6 for i, n in bumps if only is None or i in only)
-
     if through:
         if not plain_at or floor_now() is None:
             return {"skipped": "went through TokenSaver and could not be rebuilt (no counts)",
@@ -1170,8 +1199,76 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
     compact_at, compact_src = claude_settings.compacts_at(model, getattr(d.session, "cwd", None),
                                                           AUTO_COMPACT_AT)
     big_k = {k for k, s in enumerate(plain) if s > compact_at} if compact_at else set()
-    model_parts: dict[str, int] = {}
-    price([r.context for r in reqs], set(), parts=model_parts)      # what was billed, as modelled
+    times = [sim._ts(r.timestamp) for r in reqs]
+
+    def walked(other, anchor_rebuild=frozenset(), anchor_bumped=frozenset(), other_rebuild=rebuilt,
+               warm=kept_warm, t_other=ours_ttls, only=None, both=False):
+        """The other side's cost: the real bill of these requests with only the size difference
+        and the rewrites one side has priced (`bill.walk`, the one accounting core). `both`:
+        (billed, other)."""
+        from . import bill
+        pair = bill.walk([bill.Step(p, r.inp, r.read, r.write, r.out, times[k], ttls[k], max(other[k], 1),
+                                    w5=r.write_5m, anchor_rebuild=k in anchor_rebuild,
+                                    anchor_bumped=k in anchor_bumped, other_rebuild=k in other_rebuild,
+                                    other_warm=k in warm, other_ttl=t_other[k] if t_other else None)
+                          for k, (r, p) in enumerate(zip(reqs, prices))], only=only)
+        return pair if both else pair[1]
+
+    check = None
+    if not through:
+        # What was billed is plain Claude Code, exactly; TokenSaver's side is that bill with only
+        # what TokenSaver changes priced (sizes, its trims' rewrites, keep-alive, its 1-hour cache).
+        plain_cost, plain_tokens, ours_tokens = real, sum(plain), sum(ours)
+        ours_cost = walked(ours) + bump_cost
+        lo, hi = walked(ours_lo) + bump_cost, walked(ours_hi) + bump_cost
+        today_cost = ours_cost
+        actual_source = "plain"
+    elif live_bill:
+        # Through TokenSaver: what was billed is TokenSaver's side, exactly (the proxy's record of
+        # this session, keep-alive and side requests included); plain Claude Code from the live
+        # audit's counts (`bill.compute`). Requests the proxy never saw went out as Claude Code
+        # sent them, so they count the same on both sides.
+        unseen = [k for k in range(len(reqs)) if live_at[k] is None]
+        unseen_real = sum(bill_cost(reqs[k], prices[k]) for k in unseen)
+        plain_cost = live_bill["plain"] + unseen_real
+        ours_cost = live_bill["real"] + unseen_real
+        rows_main = live_bill.get("main") or []
+        plain_tokens = sum(x["plain"] for x in rows_main) + sum(reqs[k].context for k in unseen)
+        ours_tokens = sum(x["sent"] for x in rows_main) + sum(reqs[k].context for k in unseen)
+        actual_source = "billed"
+        # The replay of what ran (live's own trims), against what was really sent: the check that
+        # says how far the replay can be trusted. Today's code is then priced as the bill plus the
+        # difference between today's replay and that one, so their shared errors cancel.
+        pinned = None
+        if pin_at:
+            fl = floor_now() or 0
+            pinned = [max(v + fl, 1) for v in fill(pin_at, pin_epochs)]
+            sent_n = sum(reqs[k].context for k in pin_at)
+            err = sum(pin_at[k] + fl - reqs[k].context for k in pin_at)
+            abs_err = sum(abs(pin_at[k] + fl - reqs[k].context) for k in pin_at)
+            check = {"samples": len(pin_at), "sent_tokens": sent_n,
+                     "bias": round(err / sent_n, 4) if sent_n else None,
+                     "abs": round(abs_err / sent_n, 4) if sent_n else None}
+        base = pinned or plain
+        other = [reqs[k].context + ours[k] - base[k] for k in range(len(reqs))]
+        side_real = live_bill["real"] - live_bill.get("main_real", 0.0) - live_bill.get("bumps", 0.0)
+        bumped = {k for k in range(1, len(reqs))
+                  if any(times[k - 1] < x < times[k] for x in live_bill.get("bump_times") or [])}
+        live_rebuild = {k for k in range(len(reqs)) if (live_at[k] or {}).get("rebuild")}
+        today_cost = (walked(other, anchor_rebuild=live_rebuild, anchor_bumped=bumped, t_other=None)
+                      + bump_cost + side_real)
+        lo = hi = ours_cost
+    else:
+        # Through TokenSaver but the vault has no record of it (another machine, or older than
+        # the proxy's records): the bill against plain rebuilt from the transcript, with the
+        # trims live applied read from where the context shrank on a warm cache.
+        shrank = {k for k in range(1, len(reqs)) if entries[k][2] == entries[k - 1][2]
+                  and reqs[k].context < 0.8 * reqs[k - 1].context and reqs[k].write > 0.5 * reqs[k].context}
+        plain_cost = walked(plain, anchor_rebuild=shrank, other_rebuild=set(), warm=set(), t_other=None)
+        ours_cost, plain_tokens, ours_tokens = real, sum(plain), sum(r.context for r in reqs)
+        today_cost = walked(ours, anchor_rebuild=shrank, t_other=None) + bump_cost
+        lo = hi = ours_cost
+        actual_source = "rebuilt"
     return {"requests": len(reqs), "model": model, "breaks": breaks, "counted": len(removed_at),
             "decisions": decisions, "compactions": len(applied_at), "count_failures": failed,
             "trims": [{"cold": r["cold"], "applied": r["applied"], "reps": round(r["reps"], 1),
@@ -1182,34 +1279,40 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
                       for r in trims],
             "no_trim": no_trim, "short_trims": short_out, "short_skipped": short_skipped,
             "transcript_duplicates": tinfo.get("duplicates", 0),
-            "plain_tokens": sum(plain), "ours_tokens": sum(ours),
-            "plain_cost": round(price(plain, set()), 4),
-            "ours_cost": round(price(ours, rebuilt, kept_warm, bump_events, ours_ttls), 4),
-            "ours_cost_factor_lo": round(price(ours_lo, rebuilt, kept_warm, bump_events, ours_ttls), 4),
-            "ours_cost_factor_hi": round(price(ours_hi, rebuilt, kept_warm, bump_events, ours_ttls), 4),
+            # plain Claude Code and TokenSaver: one of the two is what was billed (`actual_source`:
+            # "plain" = a session without TokenSaver, "billed" = through it, from the proxy's
+            # record), the other is that bill with only the difference priced.
+            "plain_tokens": plain_tokens, "ours_tokens": ours_tokens,
+            "plain_cost": round(plain_cost, 4), "ours_cost": round(ours_cost, 4),
+            "actual_source": actual_source,
+            # today's TokenSaver on this session (the same as ours_cost for a session without it)
+            "today_cost": round(today_cost, 4),
+            **({"replay_check": check} if check else {}),
+            "ours_cost_factor_lo": round(lo, 4), "ours_cost_factor_hi": round(hi, 4),
             # plain Claude Code with only the cache lifetime changed: that part of the saving
-            "plain_cost_ours_ttl": round(price(plain, set(), t=ours_ttls), 4),
+            "plain_cost_ours_ttl": round(walked(plain, other_rebuild=set(), warm=set()), 4),
             "over_auto_compact": ({"requests": len(big_k), "at": compact_at, "source": compact_src,
-                                   "plain_cost": round(price(plain, set(), only=big_k), 4),
-                                   "ours_cost": round(price(ours, rebuilt, kept_warm, bump_events,
-                                                            ours_ttls, only=big_k), 4)}
-                                  if compact_at else None),
+                                   **dict(zip(("plain_cost", "ours_cost"),
+                                              (round(x, 4) for x in walked(ours, only=big_k, both=True))))}
+                                  if compact_at and not through else None),
             "keepalive_bumps": sum(n for _, n in bump_events), "keepalive_kept": len(kept_warm),
             "keepalive_cost": round(bump_cost, 4), "keepalive_saved": round(kept_saved, 4),
             "thinking_chars_removed": sum(sig_rem), "real_cost": round(real, 4),
             "prediction": cachettl.prediction(reqs),       # cache reads predicted from reply / request times
-            # What was really billed, by kind, and the cache model's split of the same requests:
-            # where the cost model check's gap comes from (tokens only).
             "real_tokens": {"input": sum(r.inp for r in reqs), "read": sum(r.read for r in reqs),
                             "write_5m": sum(r.write_5m for r in reqs),
                             "write_1h": sum(r.write - r.write_5m for r in reqs), "output": sum(r.out for r in reqs)},
-            "model_tokens": model_parts,
             "write_5m_tokens": sum(r.write_5m for r in reqs), "write_1h_tokens": sum(r.write_1h for r in reqs),
             "through_tokensaver": through,
             **({"live": live_facts(d.session.path.stem)} if through else {}),
-            # what was billed, priced by the same cache model as plain (so the two compare fairly)
-            **({"floor_tokens": floor_now(),
-                "billed_model_cost": round(price([r.context for r in reqs], set()), 4)} if through else {})}
+            **({"floor_tokens": floor_now(), "replay_plain_tokens": sum(plain),
+                "replay_ours_tokens": sum(ours)} if through else {})}
+
+
+def bill_cost(r, p) -> float:
+    """One transcript request's billed cost, from its usage."""
+    return (r.inp * p.inp + r.read * p.read + (r.write - r.write_5m) * p.write_1h
+            + r.write_5m * p.write_5m + r.out * p.out) / 1e6
 
 
 # ---- the whole machine ------------------------------------------------------------
@@ -1409,26 +1512,49 @@ def _too_early(n: int) -> str:
             f"about {LIVE_MIN_REQUESTS} of normal use); the replay above is the estimate")
 
 
-def measured_line(rows: list[dict]) -> str:
-    """For sessions that really went through TokenSaver: what you actually paid, against the
-    rebuilt plain cost and against the replay of today's TokenSaver on the same sessions."""
+REPLAY_OK = 0.02    # the replay of what ran must match what was sent within 2% before today's is shown
+
+
+def replay_check(rows: list[dict]) -> dict | None:
+    """The replay of what ran against what was really sent, over all sessions that have one."""
+    xs = [r["replay_check"] for r in rows if r.get("replay_check") and r["replay_check"].get("sent_tokens")]
+    if not xs:
+        return None
+    sent = sum(x["sent_tokens"] for x in xs)
+    return {"samples": sum(x["samples"] for x in xs), "sent_tokens": sent,
+            "bias": sum(x["bias"] * x["sent_tokens"] for x in xs) / sent,
+            "abs": sum(x["abs"] * x["sent_tokens"] for x in xs) / sent}
+
+
+def measured_line(rows: list[dict]) -> list[str]:
+    """For sessions that went through TokenSaver: what you were billed against plain Claude Code
+    (that bill with only TokenSaver's difference priced), then today's version on them, shown
+    only when the replay of what ran reproduces what was sent."""
     ts = [r for r in rows if r.get("through_tokensaver")]
     if not ts:
-        return " sessions already through TokenSaver: none"
+        return [" sessions through TokenSaver: none yet (every figure above is an estimate)"]
     seen = sum((r.get("live") or {}).get("requests") or 0 for r in ts)
     if 0 < seen < LIVE_MIN_REQUESTS:          # 0: the vault has no record of them (older)
-        return f" {len(ts)} sessions partly went through TokenSaver: " + _too_early(seen)
+        return [f" {len(ts)} sessions partly went through TokenSaver: " + _too_early(seen)]
     plain = sum(r["plain_cost"] for r in ts)
-    real = sum(r["real_cost"] for r in ts)
     ours = sum(r["ours_cost"] for r in ts)
-    # Both sides through the same cache model: what was billed (sizes TokenSaver sent) against the
-    # plain sizes rebuilt from the original messages. The real bill is shown beside it: where it is
-    # above the billed model, there were cache misses the model does not expect.
-    billed = sum(r.get("billed_model_cost") or r["real_cost"] for r in ts)
-    return (f" {len(ts)} sessions already went through TokenSaver: {_pct(billed, plain):.1f}% cheaper as it ran "
-            f"(${billed:,.2f} for what was sent vs ${plain:,.2f} plain, rebuilt from the original messages, "
-            f"the same cost model; you were billed ${real:,.2f}). Today's TokenSaver on them, replayed: "
-            f"{_pct(ours, plain):.1f}% cheaper")
+    rebuilt = sum(1 for r in ts if r.get("actual_source") != "billed")
+    how = ("rebuilt from the transcripts (this machine's proxy has no record of them)" if rebuilt == len(ts)
+           else "priced from the proxy's own token counts"
+           + (f"; {rebuilt} rebuilt from transcripts, no proxy record" if rebuilt else ""))
+    out = [f" {len(ts)} sessions went through TokenSaver: {_pct(ours, plain):.1f}% cheaper "
+           f"(billed ${ours:,.2f} vs ~${plain:,.2f} for plain Claude Code, {how})"]
+    chk = replay_check(ts)
+    today = sum(r.get("today_cost", r["ours_cost"]) for r in ts)
+    if chk is None:
+        out.append("   today's TokenSaver on them: not shown (no replay of what ran to check it against)")
+    elif abs(chk["bias"]) <= REPLAY_OK:
+        out.append(f"   today's TokenSaver on them: {_pct(today, plain):.1f}% cheaper (replay checked: replaying "
+                   f"what ran predicts what was sent to {chk['bias']:+.1%}, {chk['samples']:,} counted requests)")
+    else:
+        out.append(f"   today's TokenSaver on them: not shown: replaying what ran missed what was sent by "
+                   f"{chk['bias']:+.1%} ({chk['samples']:,} counted requests), so the replay isn't trusted here")
+    return out
 
 
 def cache_lifetime_line(rows: list[dict], decision: dict | None = None, main_ttl: str | None = None) -> str:
@@ -1544,34 +1670,9 @@ def machine_line(st: dict) -> list[str]:
                 + ("" if p.get("code") == p.get("code_on_disk") else " (older than the code on disk: restart)")
                 + f"; live measurement (audit): {audit.describe(a)}"
                 + f"; safety pause {'ON' if p.get('fallback') else 'off'}")
-    out = [head]
-    b = st.get("bill")
-    if isinstance(b, dict) and isinstance(b.get("last_7_days"), dict):
-        parts = []
-        for label in ("last_7_days", "all"):
-            x = b[label]
-            if x.get("plain"):
-                parts.append(f"{label.replace('_', ' ')} ${x['real']:,.2f} vs ${x['plain']:,.2f} plain "
-                             f"({_pct(x['real'], x['plain']):.1f}% saved, {x['requests']:,} requests)")
-        n = (b.get("all") or {}).get("requests") or 0
-        if n < LIVE_MIN_REQUESTS:
-            out.append("   live bill: " + _too_early(n))
-        elif parts:
-            out.append("   live bill: " + "; ".join(parts))
-    return out
-
-
-def cost_by_model_line(rows: list[dict]) -> list[str]:
-    """The cost model check per model, when there is more than one: a wrong price shows here."""
-    by: dict[str, list[float]] = {}
-    for r in rows:
-        v = by.setdefault(_version(r["model"]), [0.0, 0.0, 0])
-        v[0] += r["plain_cost"]
-        v[1] += r["real_cost"]
-        v[2] += 1
-    if len(by) < 2:
-        return []
-    return ["   by model: " + ", ".join(f"{m} ${a:,.2f} vs ${b:,.2f} ({n})" for m, (a, b, n) in sorted(by.items()))]
+    # The live bill (`bill.compute`, also in `proxy --stats`) stays in the result file only: it is
+    # the same accounting as the sessions above, so a second line would just repeat it.
+    return [head]
 
 
 def prediction_line(rows: list[dict]) -> list[str]:
@@ -1590,27 +1691,9 @@ def prediction_line(rows: list[dict]) -> list[str]:
             f"near the cache's expiry ({tot['edge_reply'][1]} gaps): {pct('edge_reply')} vs {pct('edge_request')}"]
 
 
-def cost_split_line(rows: list[dict]) -> list[str]:
-    """The billed tokens by kind next to the cache model's split of the same requests, so a
-    gap in the cost model check shows where it is (e.g. new tokens billed as plain input,
-    which the model prices as cache writes)."""
-    real: dict[str, int] = {}
-    model: dict[str, int] = {}
-    for r in rows:
-        for k, v in (r.get("real_tokens") or {}).items():
-            real[k] = real.get(k, 0) + v
-        for k, v in (r.get("model_tokens") or {}).items():
-            model[k] = model.get(k, 0) + v
-    if not real or not model:
-        return []
-    m = lambda n: f"{n / 1e6:,.1f}M"
-    return [f"   billed: {m(real.get('read', 0))} read, {m(real.get('write_1h', 0) + real.get('write_5m', 0))} written, "
-            f"{m(real.get('input', 0))} uncached input, {m(real.get('output', 0))} output; "
-            f"modelled: {m(model.get('read', 0))} read, {m(model.get('write', 0))} written"]
-
-
 LIMITS = (20, 33, 49, 70, 100, 150, 200)
 SHORT_BREAK_S = 300     # shorter breaks than `bg_after_min` priced from here (a 5-minute cache's life)
+
 
 
 def _usd(v: float) -> str:
@@ -1903,19 +1986,17 @@ def run(step: int = 8, since: str | None = None, yes: bool = False, out: Path | 
               f"{_pct(r['ours_tokens'], r['plain_tokens']):5.1f}% tokens  {_pct(r['ours_cost'], r['plain_cost']):5.1f}% cost  "
               f"compactions {r['compactions']}  ({time.time() - t:.0f}s)", flush=True)
     ok = [r for r in rows if "skipped" not in r]
-    plainside = [r for r in ok if not r.get("through_tokensaver")]
-    pc, rc = sum(r["plain_cost"] for r in plainside), sum(r["real_cost"] for r in plainside)
-    lines = ["", "What TokenSaver would have saved on this machine (defaults, vs plain Claude Code, "
-                 + ("with local AI, every request counted):" if mode == "full" else
-                    "without local AI: `--benchmark full` includes it):")]
+    n_ts = sum(1 for r in ok if r.get("through_tokensaver"))
+    lines = ["", "What TokenSaver saves on this machine (defaults, vs plain Claude Code, "
+                 + ("with local AI, every request counted). " if mode == "full" else
+                    "without local AI: `--benchmark full` includes it). ")
+                 + "One side of each session is what you were billed: TokenSaver's for the "
+                 f"{n_ts} that went through it, plain Claude Code's for the {len(ok) - n_ts} that did not; "
+                 "the other side is that bill with only the difference priced."]
     state = machine_state()
     lines += summarize(rows)
-    lines += [f" cost model check (sessions without TokenSaver): plain modelled ${pc:,.2f} vs your real bill ${rc:,.2f}",
-              *cost_split_line(plainside),
-              *cost_by_model_line(plainside),
-              *prediction_line(ok),
-              cache_lifetime_line(ok, ttl_decision, main_ttl),
-              measured_line(ok),
+    lines += [cache_lifetime_line(ok, ttl_decision, main_ttl),
+              *measured_line(ok),
               *live_line(ok),
               *machine_line(state),
               *trims_lines(ok, payback, after_s / 60),

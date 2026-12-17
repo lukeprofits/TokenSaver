@@ -134,18 +134,15 @@ def _json_list(text: str):
 # ---- history -----------------------------------------------------------------
 
 # Thinking signatures are long base64 but bill far less than chars/4. The rate is
-# measured continuously on this machine (`audit.signature_factor`, fitted from the
+# measured continuously on each machine (`audit.signature_factor`, fitted from the
 # requests TokenSaver sends); the proxy points SIG_FACTOR at that fit. This default
-# applies until there are enough measurements: Opus 5.5, one exact sent request
-# with the binding check passed, 2026-10-30 (Opus 5 0.200, Sonnet 5 0.262 that day).
-# It replaced 0.14 (2026-10-22, measured without the check, so possibly on thinking
-# the API had already dropped).
-# TODO(thinking-rate): revisit once Opus 5.5 has >= 10 weekly measurements from >= 3
-# sessions (`tokensaver proxy --stats`, "Thinking rate"). As of 2026-10-30 the data
-# disagrees: 0.264 (session 5e20528f) vs 0.125 / 0.123 (session 5483d59d). If the
-# fit settles well away from 0.264, set this default to it (the fallback for models
-# and machines without enough measurements) and note the date and sample size here.
-TOKENS_PER_SIGNATURE_CHAR = 0.264
+# applies until there are enough measurements: Opus 5.5, median of 13 weekly
+# measurements on exact sent requests with the binding check passed, 8 sessions,
+# 2026-10-30 to 2026-12-08 (range 0.082-0.223), one machine. It replaced 0.264
+# (2026-10-30, one request), which every coworker's benchmark used until 2026-12-17
+# (their own measurement failed on tool_addition blocks): it about doubled the thinking
+# in the rebuilt plain side.
+TOKENS_PER_SIGNATURE_CHAR = 0.130
 # Models differ (measured Opus 5 0.200, Sonnet 5 0.262), so the rate is per model:
 # the proxy sets MODEL (per thread) to the session's model around its estimates,
 # and points SIG_FACTOR at the per-model fit. Unset, or a model without enough

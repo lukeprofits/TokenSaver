@@ -68,15 +68,19 @@ def _session(ttl: str, gaps_min, n=30, model="claude-sonnet-5-5"):
     d = Path(tempfile.mkdtemp())
     key = "ephemeral_1h_input_tokens" if ttl == "1h" else "ephemeral_5m_input_tokens"
     t, rows = _t.mktime((2026, 10, 20, 9, 0, 0, 0, 0, -1)), []
+    life = cachettl.seconds(ttl)
     for i in range(n):
-        t += gaps_min.get(i, 1) * 60
+        gap = gaps_min.get(i, 1) * 60
+        t += gap
         stamp = _t.strftime("%Y-%m-%dT%H:%M:%SZ", _t.gmtime(t))
+        # as billed: a pause the cache does not survive rewrites the whole context
+        rd, w = (0, 200_100) if i and gap > life else (200_000, 100)
         rows.append({"type": "user", "timestamp": stamp, "message": {"role": "user", "content": f"step {i}"}})
         rows.append({"type": "assistant", "timestamp": stamp, "message": {
             "id": f"m{i}", "role": "assistant", "model": model,
             "content": [{"type": "text", "text": f"done {i}"}],
-            "usage": {"input_tokens": 2, "cache_read_input_tokens": 200_000, "output_tokens": 10,
-                      "cache_creation_input_tokens": 100, "cache_creation": {key: 100}}}})
+            "usage": {"input_tokens": 2, "cache_read_input_tokens": rd, "output_tokens": 10,
+                      "cache_creation_input_tokens": w, "cache_creation": {key: w}}}})
     path = d / "s.jsonl"
     path.write_text("\n".join(json.dumps(r) for r in rows))
     return NS(session=NS(path=path, primary_model=model), price=pricing.price_for(model), stem="s")
