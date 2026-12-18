@@ -630,6 +630,9 @@ def main() -> int:
     proxy.REWRITE = "forward"
     audit.UPSTREAM, audit.MIN_GAP_S, audit.SETTLE_S = upstream, 0, 0
     audit._per_session.clear()
+    from tokensaver import backfill
+    backfill_max = backfill.MAX_PER_JOB
+    backfill.MAX_PER_JOB = 0      # the live checks first; counting missed requests is checked below
     try:
         def ct_calls():
             return [r for r in RECEIVED if "count_tokens" in r["path"]]
@@ -677,6 +680,22 @@ def main() -> int:
               set(meta.get("passes") or {}) >= set(audit.ATTRIBUTE) - {"path_aliases"}
               and all({"on", "saving", "changed"} <= set(v) for v in (meta.get("passes") or {}).values()),
               "a pass that costs tokens could never be found")
+        # Requests the audit missed (sess-a0, sent with the audit off) are counted after a live
+        # pair, from the stored original rebuilt to exactly what was sent (`backfill`).
+        backfill.MAX_PER_JOB, backfill._ids, backfill._loaded = backfill_max, [], 0.0
+        RECEIVED.clear()
+        post(base + "/v1/messages", body, dict(headers, **{"x-claude-code-session-id": "sess-a5"}))
+        time.sleep(1.5)
+        calls = ct_calls()
+        conn = sqlite3.connect(proxy.vault.DB_PATH)
+        rows = [json.loads(m) for (m,) in conn.execute(
+            "SELECT meta FROM events WHERE kind='token_audit' AND session_id='sess-a0'").fetchall()]
+        conn.close()
+        check("a request the audit missed is counted later, after the live pair",
+              any(r.get("reason") == "backfill" and r.get("tokens_original", 0) > r.get("tokens_sent", 0) > 0
+                  for r in rows) and len(calls) > 2 and RECEIVED.index(calls[0]) > 0,
+              "requests counted from bytes overstate the saving (a coworker: 0 of 1,620 counted)")
+        backfill.MAX_PER_JOB = 0
         CT_STATUS[0] = 429
         RECEIVED.clear()
         post(base + "/v1/messages", body, dict(headers, **{"x-claude-code-session-id": "sess-a3"}))
@@ -707,6 +726,7 @@ def main() -> int:
         CT_STATUS[0] = 200
         audit._state.update(disabled=None, pause_until=0.0, backoff=0.0, refused_run=0, pause_why=None)
         audit._bad_auth.clear()
+        backfill.MAX_PER_JOB = backfill_max
         proxy.config.unset("audit", "user")
         proxy.REWRITE = ""
 

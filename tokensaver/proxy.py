@@ -47,7 +47,7 @@ import urllib.request
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import audit, background, cachettl, config, keepalive, machine, passes, pricing, prune, vault
+from . import audit, background, backfill, cachettl, config, keepalive, machine, passes, pricing, prune, vault
 
 # Settings come from `config`: the file, or env vars for a proxy started by
 # hand. A launchd-run proxy sees no shell env, so the file is the source.
@@ -706,12 +706,24 @@ def _commit(session: str, st: dict, pending: dict, messages: list, alias_choice:
     # later thinking is bound to the new prefix.
     # A trim applied from now on keeps the tools the old part added (background.tool_changes),
     # also for one prepared by older code; a trim applied before keeps its sent bytes.
-    st["applied"], st["pending"] = dict(pending, tail_end=len(messages), carry_tools=True), None
+    st["applied"], st["pending"] = dict(pending, tail_end=len(messages), carry_tools=background.NET), None
     # A free point: the alias choice measured for this compaction (or none)
     # takes effect with it, and is frozen until the next.
     st["aliases"] = dict(alias_choice or {"mode": "off", "why": "no measurement"}, since="compaction")
     st["free_point"] = "compaction"
     _bg_save(session, st)
+    # On the record, so a request sent with it can be built again and counted later if the
+    # live audit missed it (`backfill`): the trim exactly as applied, and the alias plan that
+    # takes effect with it (frozen until the next compaction).
+    try:
+        a = st["aliases"]
+        vault.record(backfill.TRIM_KIND, tool="proxy", session_id=session, index=False,
+                     content=json.dumps(dict(st["applied"], alias_plan=a.get("plan") if a.get("mode") == "plan"
+                                             else "off"), ensure_ascii=False),
+                     summary=f"trim applied at message {st['applied'].get('cut')}",
+                     meta={"cut": st["applied"].get("cut"), "made": st["applied"].get("made")})
+    except Exception:
+        pass
 
 
 def _drop_stale_pending(st: dict, messages: list) -> bool:
@@ -811,7 +823,7 @@ def _bg(messages: list, session: str | None, skeleton: dict | None = None,
                     ok, why = False, "estimated saving under the 20% margin (no real count)"
                 if not ok:
                     info["bg_skipped"] = why
-                applied_now = ok and background.apply(messages, dict(pending, carry_tools=True)) is not None
+                applied_now = ok and background.apply(messages, dict(pending, carry_tools=background.NET)) is not None
                 if applied_now:
                     _commit(session, st, pending, messages, None)
                     info["bg_applied"] = True
@@ -1811,7 +1823,7 @@ def _decide(session: str, request: dict, original: list, cold: bool, headers: di
     """{"apply": bool, "info": {...}}; commits the compaction when it applies."""
     st = _bg_load(session)
     pending = st.get("pending") or {}
-    compacted = background.apply(original, dict(pending, tail_end=len(original), carry_tools=True))
+    compacted = background.apply(original, dict(pending, tail_end=len(original), carry_tools=background.NET))
     if compacted is None:
         return {"apply": False, "info": {"bg_skipped": "history changed since the compaction was made"}}
     exclude = _exclude({"passes_off": list(pass_verdicts()), "model": request.get("model")})

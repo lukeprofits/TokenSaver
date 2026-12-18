@@ -287,6 +287,7 @@ def undefer(tools, names) -> list | None:
 
 
 TOOL_CHANGES = ("tool_addition", "tool_removal")
+NET = "net"    # `carry_tools` of a trim made from 2026-12-18: carries the net changes (`_net`)
 
 
 def _no_cache_control(block: dict) -> dict:
@@ -301,7 +302,7 @@ def _no_cache_control(block: dict) -> dict:
     return out
 
 
-def tool_changes(messages: list) -> list[dict]:
+def tool_changes(messages: list, net: bool = True) -> list[dict]:
     """The `tool_addition` / `tool_removal` blocks of these messages' mid-conversation
     system messages, in order. Claude Code (about 2.1.267+) adds and withdraws tools
     this way (an MCP server that connects late, a tool that disappears); a trim that
@@ -315,7 +316,51 @@ def tool_changes(messages: list) -> list[dict]:
         for x in _items(m):
             if isinstance(x, dict) and x.get("type") in TOOL_CHANGES:
                 out.append(_no_cache_control(x))
-    return out
+    # `net=False`: every block, as trims applied before 2026-12-18 carry them (their bytes
+    # must not change while they are in force: the cache would be written again).
+    return _net(out) if net else out
+
+
+def _change_key(block: dict) -> tuple | None:
+    """(how, tool name) of a change this module understands, else None (passed through)."""
+    tool = block.get("tool") if isinstance(block.get("tool"), dict) else {}
+    if tool.get("type") == "tool_reference" and tool.get("name"):
+        return "ref", tool["name"]
+    d = tool.get("definition") if isinstance(tool.get("definition"), dict) else {}
+    if tool.get("type") == "tool_definition" and d.get("name"):
+        return "value", d["name"]
+    return None
+
+
+def _net(blocks: list[dict]) -> list[dict]:
+    """The same tools in force after these changes, with fewer of them. Only what the
+    docs (mid-conversation system messages) make exact:
+    - an identical addition while the same one is in force is a no-op: dropped;
+    - a tool added by value (so not declared in `tools`) and later removed: both dropped,
+      with every by-value addition of it since it was last removed;
+    everything else is kept as sent, in order: by-reference additions and removals of a
+    declared tool (whether it was deferred isn't known here), MCP references, unknown
+    shapes. A coworker's by-value MCP tools come and go as servers reconnect, and each
+    definition can be thousands of tokens."""
+    keep = [True] * len(blocks)
+    open_: dict = {}          # tool name -> indexes of the additions in force since its last removal
+    for i, b in enumerate(blocks):
+        key = _change_key(b)
+        if key is None:
+            continue
+        how, name = key
+        if b.get("type") == "tool_addition":
+            idx = open_.setdefault(name, [])
+            if any(blocks[j] == b for j in idx if keep[j]):
+                keep[i] = False
+            else:
+                idx.append(i)
+        elif how == "ref":
+            idx = open_.pop(name, [])
+            if idx and all(_change_key(blocks[j])[0] == "value" for j in idx):
+                for j in idx + [i]:
+                    keep[j] = False
+    return [b for b, k in zip(blocks, keep) if k]
 
 
 def _is_turn_start(message: dict) -> bool:
@@ -747,7 +792,7 @@ def _extract(messages: list, cut: int, prune: set[int] | None = None, shrink=Non
               "old_tokens": size_tokens(old),
               "new_tokens": len(text) // CHARS_PER_TOKEN
               + (size_tokens([{"role": "system", "content": carried}]) if carried else 0),
-              "made": time.time(), "summary_seconds": 0, "carry_tools": True}
+              "made": time.time(), "summary_seconds": 0, "carry_tools": NET}
     return result, candidate_for
 
 
@@ -800,7 +845,8 @@ def apply(messages: list, prepared: dict) -> list | None:
     first = dict(messages[cut])
     if not _is_turn_start(first):
         return None
-    carried = tool_changes(messages[:cut]) if prepared.get("carry_tools") else []
+    carried = (tool_changes(messages[:cut], net=prepared["carry_tools"] == NET)
+               if prepared.get("carry_tools") else [])
     if carried and cut + 1 < len(messages) and messages[cut + 1].get("role") == "user":
         return None      # no valid place for a system message (user -> system -> user is refused)
     first["content"] = [{"type": "text", "text": prepared["text"]}] + list(_items(first))

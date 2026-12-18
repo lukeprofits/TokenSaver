@@ -537,8 +537,49 @@ def _worker() -> None:
                 time.sleep(min(wait, 1.0))
             if not _state["disabled"]:
                 _run(job)
+                _backfill(job)
         except Exception:
             pass
+
+
+BACKFILL_HEADROOM = 0.25     # of the rate limit left, below which nothing old is counted
+
+
+def _backfill(live: dict) -> None:
+    """Count up to `backfill.MAX_PER_JOB` past requests the audit missed, on the login of the
+    live job just counted, with spare budget only (see `backfill`). Never raises."""
+    try:
+        from . import backfill
+        for _ in range(backfill.MAX_PER_JOB):
+            if (_state["disabled"] or not _q.empty() or paused() or _stale_auth(live)
+                    or not live.get("ok")
+                    or _state["calls_today"] + 2 > int(config.get("audit_max_per_day"))):
+                return
+            lim, rem = _state.get("limit"), _state.get("remaining")
+            if lim and rem is not None and rem < BACKFILL_HEADROOM * lim:
+                return
+            job = backfill.next_job()
+            if job is None:
+                return
+            # Betas the body needs that the live request's header lacks (another session's
+            # tool changes, say): the vault keeps bodies, not headers.
+            hdrs = dict(live["headers"])
+            have = hdrs.get("anthropic-beta") or ""
+            extra = [b for b in body_betas(json.loads(job["sent"])) if b not in have]
+            if extra:
+                hdrs["anthropic-beta"] = ",".join(x for x in [have] + extra if x)
+            job["headers"] = hdrs
+            while True:
+                wait = max(_state["pause_until"], _state["last_call"] + pace_gap()) - time.time()
+                if wait <= 0 or _state["disabled"]:
+                    break
+                time.sleep(min(wait, 1.0))
+            if not _q.empty() or _state["disabled"]:
+                backfill._ids.append(job["backfill"])     # a live job came in: this one later
+                return
+            _run(job)
+    except Exception:
+        pass
 
 
 def _stripped_thinking(job: dict) -> int:
@@ -568,6 +609,12 @@ def _run(job: dict) -> None:
         _state["calls_today"] += 1
         statuses.append(code)
         if n is None:
+            if job.get("backfill") and code == 400:
+                # This old body is refused (a shape the API stopped taking, say): skipped for
+                # good; the live audit isn't paused for it.
+                from . import backfill
+                backfill.skip(job["backfill"], f"count_tokens returned 400 ({_state.get('last_error') or ''})")
+                return
             _on_error(code, rh, job)
             return
         counts.append(n)
@@ -625,7 +672,8 @@ def _run(job: dict) -> None:
                               "changed": True, "chars": abs(len(variant_msgs) - len(sent_msgs))}
             if name == "path_aliases" and was_on:
                 without[name] = n
-    _remember(job["session"], counts[0], counts[1], rs.get("bytes_in"), rs.get("bytes_out"))
+    if not job.get("backfill"):
+        _remember(job["session"], counts[0], counts[1], rs.get("bytes_in"), rs.get("bytes_out"))
     vault.record("token_audit", tool="proxy", session_id=job["session"],
                  summary=f"tokens {counts[0]:,} -> {counts[1]:,} "
                          f"({100 * (1 - counts[1] / max(counts[0], 1)):.1f}% saved), {job['why']}",
@@ -636,8 +684,12 @@ def _run(job: dict) -> None:
                        "without": without, "passes": per_pass, "aliases": rs.get("aliases"),
                        "attribution_base": "as_built" if base else "original",
                        "method": "no_thinking", "tokens_original_nt": content_nt[0],
-                       "tokens_sent_nt": content_nt[1], "thinking_removed": thinking_removed},
+                       "tokens_sent_nt": content_nt[1], "thinking_removed": thinking_removed,
+                       **({"event_id": job["backfill"]} if job.get("backfill") else {})},
                  index=False)
+    job["ok"] = True
+    if job.get("backfill"):
+        return
     try:
         _samples_job(job)
     except Exception:
