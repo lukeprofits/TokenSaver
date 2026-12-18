@@ -54,6 +54,7 @@ file holds numbers only: no paths, prompts or content.
 
 from __future__ import annotations
 
+import collections
 import hashlib
 import json
 import os
@@ -1186,6 +1187,7 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
         return pair if both else pair[1]
 
     check = None
+    plain_how = None
     if not through:
         # What was billed is plain Claude Code, exactly; TokenSaver's side is that bill with only
         # what TokenSaver changes priced (sizes, its trims' rewrites, keep-alive, its 1-hour cache).
@@ -1207,6 +1209,9 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
         plain_tokens = sum(x["plain"] for x in rows_main) + sum(reqs[k].context for k in unseen)
         ours_tokens = sum(x["sent"] for x in rows_main) + sum(reqs[k].context for k in unseen)
         actual_source = "billed"
+        # How each request's plain size was known (`bill._deltas`): counted, between counts or
+        # sent unchanged are measured; from bytes (or nothing) is an estimate. The headline says so.
+        plain_how = dict(collections.Counter(x.get("how") or "unknown" for x in rows_main))
         # The check that says how far the replay can be trusted: its plain Claude Code size (the
         # transcript counted, plus the floor) against the one the proxy measured (billed size +
         # the audit's exact difference), on the requests with an audit. That size is the only
@@ -1258,6 +1263,7 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
             "plain_tokens": plain_tokens, "ours_tokens": ours_tokens,
             "plain_cost": round(plain_cost, 4), "ours_cost": round(ours_cost, 4),
             "actual_source": actual_source,
+            "plain_how": plain_how,
             # today's TokenSaver on this session (the same as ours_cost for a session without it)
             "today_cost": round(today_cost, 4),
             **({"replay_check": check} if check else {}),
@@ -1485,7 +1491,12 @@ def _too_early(n: int) -> str:
             f"about {LIVE_MIN_REQUESTS} of normal use); the replay above is the estimate")
 
 
-REPLAY_OK = 0.02    # the replay's plain size must match the measured one within 2% before today's is shown
+# Share of requests whose plain size the proxy measured (counted, between counts, or sent
+# unchanged): at COUNTED_OK the headline is "priced from the proxy's own token counts"; below,
+# it gives the share; below COUNTED_MOST it says the figure is an estimate (2026-12-18: a
+# coworker's 1,620 requests had 0 counted, and the line claimed the proxy's counts).
+COUNTED_OK, COUNTED_MOST = 0.9, 0.5
+REPLAY_OK = 0.02   # the replay's plain size must match the measured one within 2% before today's is shown
 
 
 def replay_check(rows: list[dict]) -> dict | None:
@@ -1513,9 +1524,16 @@ def measured_line(rows: list[dict]) -> list[str]:
     plain = sum(r["plain_cost"] for r in ts)
     ours = sum(r["ours_cost"] for r in ts)
     rebuilt = sum(1 for r in ts if r.get("actual_source") != "billed")
+    kinds: collections.Counter = collections.Counter()
+    for r in ts:
+        kinds.update(r.get("plain_how") or {})
+    n_kinds = sum(kinds.values())
+    share = (kinds["counted"] + kinds["between counts"] + kinds["unchanged"]) / n_kinds if n_kinds else 1.0
+    counts = ("priced from the proxy's own token counts" if share >= COUNTED_OK else
+              f"{100 * share:.0f}% of requests priced from the proxy's token counts, the rest estimated "
+              "from request bytes")
     how = ("rebuilt from the transcripts (this machine's proxy has no record of them)" if rebuilt == len(ts)
-           else "priced from the proxy's own token counts"
-           + (f"; {rebuilt} rebuilt from transcripts, no proxy record" if rebuilt else ""))
+           else counts + (f"; {rebuilt} rebuilt from transcripts, no proxy record" if rebuilt else ""))
     out = [f" {len(ts)} sessions went through TokenSaver: {_pct(ours, plain):.1f}% cheaper "
            f"(billed ${ours:,.2f} vs ~${plain:,.2f} for plain Claude Code, {how})"]
     chk = replay_check(ts)
@@ -1528,6 +1546,9 @@ def measured_line(rows: list[dict]) -> list[str]:
     else:
         out.append(f"   today's TokenSaver on them: not shown: the replay's plain Claude Code size missed the measured "
                    f"one by {chk['bias']:+.1%} ({chk['samples']:,} audited requests), so the replay isn't trusted here")
+    if n_kinds and share < COUNTED_MOST:
+        out.append("   the live token count wasn't working on most of these requests (see `tokensaver "
+                   "proxy --stats` for why), so the saving above is mostly an estimate")
     return out
 
 

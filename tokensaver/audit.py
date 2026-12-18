@@ -187,6 +187,46 @@ def payload(raw: bytes, no_thinking: bool = False) -> dict | None:
                         if isinstance(t, dict) and t.get("type") in (None, "custom")]
         if not out["tools"]:
             out.pop("tools")
+    out["messages"] = _known_tool_changes(out["messages"], {t.get("name") for t in out.get("tools") or []})
+    return out
+
+
+def _known_tool_changes(messages: list, known: set) -> list:
+    """The messages with only the tool changes that fit the tools kept above. A
+    `tool_reference` names a tool in `tools`; once that tool is left out (not custom), the
+    API refuses the reference: a coworker's audit was off for weeks on "tool_addition/
+    tool_removal references unknown tool 'advisor'" (2026-12-18). A change by value of a
+    non-custom tool goes the way that tool would. A system message left empty goes too.
+    Both bodies of a pair hold the same changes, so their difference is unchanged."""
+    known = set(known)
+    out = []
+    for m in messages:
+        if not (isinstance(m, dict) and m.get("role") == "system" and isinstance(m.get("content"), list)):
+            out.append(m)
+            continue
+        kept = []
+        for x in m["content"]:
+            if not (isinstance(x, dict) and x.get("type") in ("tool_addition", "tool_removal")):
+                kept.append(x)
+                continue
+            tool = x.get("tool") if isinstance(x.get("tool"), dict) else {}
+            if tool.get("type") == "tool_reference":
+                name = tool.get("name")
+                if name not in known:
+                    continue
+                if x["type"] == "tool_removal":
+                    known.discard(name)
+            elif tool.get("type") == "tool_definition":
+                d = tool.get("definition") if isinstance(tool.get("definition"), dict) else {}
+                if d.get("type") not in (None, "custom"):
+                    continue
+                if x["type"] == "tool_addition":
+                    known.add(d.get("name"))
+                else:
+                    known.discard(d.get("name"))
+            kept.append(x)
+        if kept or not m["content"]:
+            out.append(dict(m, content=kept))
     return out
 
 

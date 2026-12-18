@@ -198,8 +198,10 @@ def _deltas(rows: list, d_by: dict) -> tuple[list, int, int]:
         if r["key"] in d_by:
             out[i] = d_by[r["key"]]
             audited += 1
+            r["how"] = "counted"
         elif rw.get("bytes_in") and rw.get("bytes_in") == rw.get("bytes_out"):
             out[i] = 0
+            r["how"] = "unchanged"
         groups.setdefault((r["session"], r["cls"] == "main", rw.get("bg_cut"), rw.get("bg_made")), []).append(i)
     for idx in groups.values():
         known = [i for i in idx if out[i] is not None and rows[i]["key"] in d_by]
@@ -213,13 +215,17 @@ def _deltas(rows: list, d_by: dict) -> tuple[list, int, int]:
                 a, b = before[-1], after[0]
                 out[i] = round(out[a] + (out[b] - out[a]) * (i - a) / (b - a))
                 interpolated += 1
+                rows[i]["how"] = "between counts"
             elif before or after:
                 out[i] = out[before[-1] if before else after[0]]
                 interpolated += 1
+                rows[i]["how"] = "between counts"
             elif rw.get("bytes_in") and rw.get("bytes_out"):
                 out[i] = max(round(rows[i]["sent"] * (rw["bytes_in"] / rw["bytes_out"] - 1) * BYTES_TO_TOKENS), 0)
+                rows[i]["how"] = "bytes"
             else:
                 out[i] = 0
+                rows[i]["how"] = "unknown"
     return out, audited, interpolated
 
 
@@ -320,7 +326,8 @@ def compute(session_prefix: str = "", since: str = "") -> Bill:
                 p, inp, rd, w, out, t, ttl, plain_size, w5=w5, anchor_rebuild=rebuild))
             # For the benchmark: each main request, matched to its transcript by its usage.
             s.setdefault("main", []).append({"usage": (rd, w, out), "sent": sent, "plain": plain_size,
-                                             "rebuild": rebuild, "audited": r["key"] in d_by})
+                                             "rebuild": rebuild, "audited": r["key"] in d_by,
+                                             "how": r.get("how")})
             last[session] = (t, sent)
             ttl_of[session] = ttl
             last_main_id[session] = r["id"]
