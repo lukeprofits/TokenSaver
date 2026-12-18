@@ -287,9 +287,15 @@ SIG_WINDOW_DAYS = 60
 def count_copy(body: dict) -> dict:
     """A count_tokens body count_tokens accepts: Claude Code puts fields on a message
     (seen: `output_config`) and `thinking.display: "updates"` that the Messages API
-    takes and count_tokens rejects. Neither changes what is billed as input."""
-    out = dict(body, messages=[{k: v for k, v in m.items() if k in ("role", "content")}
-                               if isinstance(m, dict) else m for m in body.get("messages") or []])
+    takes and count_tokens rejects. Neither changes what is billed as input.
+    A system message that carried only such a field (Claude Code sets effort mid-conversation
+    as `{"role": "system", "content": [], "output_config": ...}`) is left out: count_tokens
+    refuses it empty ("system content must contain at least one block"), which failed 36 of
+    117 trim decisions' "now" count here (2026-12-17), and it holds no input."""
+    msgs = [{k: v for k, v in m.items() if k in ("role", "content")} if isinstance(m, dict) else m
+            for m in body.get("messages") or []]
+    out = dict(body, messages=[m for m in msgs if not (
+        isinstance(m, dict) and m.get("role") == "system" and m.get("content") in ([], "", None))])
     if isinstance(out.get("thinking"), dict):
         out["thinking"] = {k: v for k, v in out["thinking"].items() if k != "display"}
     return out

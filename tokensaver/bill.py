@@ -236,10 +236,12 @@ def compute(session_prefix: str = "", since: str = "") -> Bill:
     for rid, _, session in audits:
         m = vault.read_meta(rid)
         # Only thinking-fair counts (audit.py, 2026-10-22); `tokens_original` already holds the
-        # thinking TokenSaver removed, priced at the rate in use then.
+        # thinking TokenSaver removed, priced at the rate in use then. Not clamped at 0: a
+        # trim that sends more than plain Claude Code is a cost (2026-12-16: one did, by ~31K
+        # tokens a request for 102 requests, and the clamp showed them as break-even).
         if m.get("tokens_sent") and m.get("method") == "no_thinking":
             d_by.setdefault((session, m.get("bytes_in"), m.get("bytes_out")),
-                            max(int(m["tokens_original"]) - int(m["tokens_sent"]), 0))
+                            int(m["tokens_original"]) - int(m["tokens_sent"]))
     rows = []
     for rid, ts, session in raw:
         m = vault.read_meta(rid)
@@ -318,7 +320,7 @@ def compute(session_prefix: str = "", since: str = "") -> Bill:
                 p, inp, rd, w, out, t, ttl, plain_size, w5=w5, anchor_rebuild=rebuild))
             # For the benchmark: each main request, matched to its transcript by its usage.
             s.setdefault("main", []).append({"usage": (rd, w, out), "sent": sent, "plain": plain_size,
-                                             "rebuild": rebuild, "cut": rw.get("bg_cut")})
+                                             "rebuild": rebuild, "audited": r["key"] in d_by})
             last[session] = (t, sent)
             ttl_of[session] = ttl
             last_main_id[session] = r["id"]

@@ -933,10 +933,6 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
                 hits = by_usage.get((r.read, r.write, r.out))
                 if hits:
                     live_at[k] = hits.pop(0)
-    pin, pin_epoch = None, 0             # the replay pinned to the trims live really applied
-    pin_at: dict[int, int] = {}
-    pin_epochs: list = []
-    counted_ours: dict[int, int] = {}   # the replay's own count at each sampled request
     plain_at: dict[int, int] = {}
     floor_samples: list[int] = []
     first_break = next((k for k in range(1, len(reqs))
@@ -947,8 +943,6 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
         if a is None or b is None:
             return None
         sig = bg._signature_chars(hist) - bg._signature_chars(ours)
-        if k is not None:
-            counted_ours[k] = b + round(factor * bg._signature_chars(ours))
         if through and k is not None:
             plain_at[k] = a + round(factor * bg._signature_chars(hist))
             if k < first_break:
@@ -1074,40 +1068,17 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
                 sample = False
             if sample or needed:
                 ours = passes.rewrite_messages(bg.apply(hist, applied) if applied else hist, aliases="off", exclude=exclude)
-            if live_bill:
-                # The same history with the trim live really had in force here (none where the
-                # proxy did not see the request): the replay of what ran, to check the replay
-                # against the bill and to measure today's code against it.
-                c = (live_at[k] or {}).get("cut")
-                if not isinstance(c, int) or not 0 < c < len(hist):
-                    if pin is not None:
-                        pin, pin_epoch = None, pin_epoch + 1
-                elif pin is None or pin["cut"] != c or bg.apply(hist, pin) is None:
-                    made = bg._extract(hist, c)[0]
-                    pin = dict(made, tail_end=len(hist)) if made else None
-                    if pin is not None and bg.apply(hist, pin) is None:
-                        pin = None
-                    pin_epoch += 1
         epochs.append(epoch)
-        pin_epochs.append((entry[2], pin_epoch))
         if ours is not None:
             g = removed(hist, ours, k)
             if g is not None:
                 removed_at[k], sig_at[k] = g
             else:
                 failed += 1
-            if live_bill and live_at[k] is not None and g is not None:
-                pinned = passes.rewrite_messages(bg.apply(hist, pin) if pin else hist, aliases="off", exclude=exclude)
-                if pinned == ours:
-                    pin_at[k] = counted_ours[k]
-                else:
-                    n = count(model, pinned)
-                    if n is not None:
-                        pin_at[k] = n + round(factor * bg._signature_chars(pinned))
 
-    def fill(at: dict[int, int], eps: list | None = None) -> list[int]:
+    def fill(at: dict[int, int]) -> list[int]:
         """One value per request: counted ones as is, the rest interpolated within the epoch."""
-        eps = epochs if eps is None else eps
+        eps = epochs
         vals = []
         for k, ep in enumerate(eps):
             if k in at:
@@ -1236,21 +1207,23 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
         plain_tokens = sum(x["plain"] for x in rows_main) + sum(reqs[k].context for k in unseen)
         ours_tokens = sum(x["sent"] for x in rows_main) + sum(reqs[k].context for k in unseen)
         actual_source = "billed"
-        # The replay of what ran (live's own trims), against what was really sent: the check that
-        # says how far the replay can be trusted. Today's code is then priced as the bill plus the
-        # difference between today's replay and that one, so their shared errors cancel.
-        pinned = None
-        if pin_at:
-            fl = floor_now() or 0
-            pinned = [max(v + fl, 1) for v in fill(pin_at, pin_epochs)]
-            sent_n = sum(reqs[k].context for k in pin_at)
-            err = sum(pin_at[k] + fl - reqs[k].context for k in pin_at)
-            abs_err = sum(abs(pin_at[k] + fl - reqs[k].context) for k in pin_at)
-            check = {"samples": len(pin_at), "sent_tokens": sent_n,
-                     "bias": round(err / sent_n, 4) if sent_n else None,
-                     "abs": round(abs_err / sent_n, 4) if sent_n else None}
-        base = pinned or plain
-        other = [reqs[k].context + ours[k] - base[k] for k in range(len(reqs))]
+        # The check that says how far the replay can be trusted: its plain Claude Code size (the
+        # transcript counted, plus the floor) against the one the proxy measured (billed size +
+        # the audit's exact difference), on the requests with an audit. That size is the only
+        # modelled part of today's figure: today's TokenSaver is the measured plain size minus
+        # what today's code removes from it (a count difference, no floor in it).
+        # Before 2026-12-17 the replay rebuilt live's own trims from their cut index instead,
+        # but that index numbers the proxy's request messages, not the transcript's: no trim
+        # applied, and the check measured plain against sent (+34.7% on this machine).
+        measured = [live_at[k]["plain"] if live_at[k] else reqs[k].context for k in range(len(reqs))]
+        audited = [k for k in range(len(reqs)) if live_at[k] and live_at[k].get("audited")]
+        meas_n = sum(measured[k] for k in audited)
+        if meas_n:
+            err = sum(plain[k] - measured[k] for k in audited)
+            abs_err = sum(abs(plain[k] - measured[k]) for k in audited)
+            check = {"samples": len(audited), "measured_tokens": meas_n,
+                     "bias": round(err / meas_n, 4), "abs": round(abs_err / meas_n, 4)}
+        other = [max(measured[k] - rem[k], 1) for k in range(len(reqs))]
         side_real = live_bill["real"] - live_bill.get("main_real", 0.0) - live_bill.get("bumps", 0.0)
         bumped = {k for k in range(1, len(reqs))
                   if any(times[k - 1] < x < times[k] for x in live_bill.get("bump_times") or [])}
@@ -1512,24 +1485,25 @@ def _too_early(n: int) -> str:
             f"about {LIVE_MIN_REQUESTS} of normal use); the replay above is the estimate")
 
 
-REPLAY_OK = 0.02    # the replay of what ran must match what was sent within 2% before today's is shown
+REPLAY_OK = 0.02    # the replay's plain size must match the measured one within 2% before today's is shown
 
 
 def replay_check(rows: list[dict]) -> dict | None:
-    """The replay of what ran against what was really sent, over all sessions that have one."""
-    xs = [r["replay_check"] for r in rows if r.get("replay_check") and r["replay_check"].get("sent_tokens")]
+    """The replay's plain Claude Code size against the one the proxy measured, over all
+    sessions that have audited requests."""
+    xs = [r["replay_check"] for r in rows if r.get("replay_check") and r["replay_check"].get("measured_tokens")]
     if not xs:
         return None
-    sent = sum(x["sent_tokens"] for x in xs)
-    return {"samples": sum(x["samples"] for x in xs), "sent_tokens": sent,
-            "bias": sum(x["bias"] * x["sent_tokens"] for x in xs) / sent,
-            "abs": sum(x["abs"] * x["sent_tokens"] for x in xs) / sent}
+    n = sum(x["measured_tokens"] for x in xs)
+    return {"samples": sum(x["samples"] for x in xs), "measured_tokens": n,
+            "bias": sum(x["bias"] * x["measured_tokens"] for x in xs) / n,
+            "abs": sum(x["abs"] * x["measured_tokens"] for x in xs) / n}
 
 
 def measured_line(rows: list[dict]) -> list[str]:
     """For sessions that went through TokenSaver: what you were billed against plain Claude Code
     (that bill with only TokenSaver's difference priced), then today's version on them, shown
-    only when the replay of what ran reproduces what was sent."""
+    only when the replay's plain size matches the one the proxy measured."""
     ts = [r for r in rows if r.get("through_tokensaver")]
     if not ts:
         return [" sessions through TokenSaver: none yet (every figure above is an estimate)"]
@@ -1547,13 +1521,13 @@ def measured_line(rows: list[dict]) -> list[str]:
     chk = replay_check(ts)
     today = sum(r.get("today_cost", r["ours_cost"]) for r in ts)
     if chk is None:
-        out.append("   today's TokenSaver on them: not shown (no replay of what ran to check it against)")
+        out.append("   today's TokenSaver on them: not shown (no audited requests to check the replay against)")
     elif abs(chk["bias"]) <= REPLAY_OK:
-        out.append(f"   today's TokenSaver on them: {_pct(today, plain):.1f}% cheaper (replay checked: replaying "
-                   f"what ran predicts what was sent to {chk['bias']:+.1%}, {chk['samples']:,} counted requests)")
+        out.append(f"   today's TokenSaver on them: {_pct(today, plain):.1f}% cheaper (replay checked: its plain "
+                   f"Claude Code size matches the measured one to {chk['bias']:+.1%}, {chk['samples']:,} audited requests)")
     else:
-        out.append(f"   today's TokenSaver on them: not shown: replaying what ran missed what was sent by "
-                   f"{chk['bias']:+.1%} ({chk['samples']:,} counted requests), so the replay isn't trusted here")
+        out.append(f"   today's TokenSaver on them: not shown: the replay's plain Claude Code size missed the measured "
+                   f"one by {chk['bias']:+.1%} ({chk['samples']:,} audited requests), so the replay isn't trusted here")
     return out
 
 

@@ -766,7 +766,10 @@ def _bg(messages: list, session: str | None, skeleton: dict | None = None,
     # in-flight request and the audit jobs it queues. Real counts for a
     # free-point decision are made on the request that reaches it.
     _LIVE[session] = {"last": now, "messages": messages, "skeleton": skeleton or {},
-                      "ttl": (_TTL.get(session) or [None, None])[1]}
+                      "ttl": (_TTL.get(session) or [None, None])[1],
+                      # the last billed size, until this request's own usage replaces it
+                      # (`_decide` falls back on it when "now" cannot be counted)
+                      "sent_tokens": (prev or {}).get("sent_tokens")}
     with _STATE_LOCK:
         st = _bg_load(session)
         info: dict = {}
@@ -1826,6 +1829,14 @@ def _decide(session: str, request: dict, original: list, cold: bool, headers: di
     info: dict = {"bg_counts": n, "bg_count_s": round(time.time() - t0, 2)}
     if _COUNT_WHY:
         info["bg_count_errors"] = dict(_COUNT_WHY)
+    last_billed = int((_LIVE.get(session) or {}).get("sent_tokens") or 0)
+    if "now" not in n and "off" in n and last_billed:
+        # The trimmed body counted but this one did not: the size this session was last
+        # billed at stands in. It is a little under "now" (it lacks the newest turn), so
+        # the trim looks less worth it, never more. 2026-12-16: "now" failed, the estimate
+        # said 75K -> 29K, and the trim made each later request ~31K tokens bigger.
+        n = dict(n, now=last_billed)        # a copy: `bg_counts` keeps what was counted
+        info["bg_now_from"] = "last billed size"
     if "now" not in n or "off" not in n:
         ok, why = (True, "cache expired") if cold else _warm_ok(pending)
         if ok and cold and not _estimate_margin_ok(pending):
@@ -1859,7 +1870,9 @@ def _decide(session: str, request: dict, original: list, cold: bool, headers: di
         vault.record("bg_decision", tool="proxy", session_id=session, index=False,
                      summary=f"compaction {'applied' if ok else 'skipped'}: {why}",
                      meta=dict(info, cold=cold, cut=pending.get("cut"),
-                               basis="counted" if "now" in n and "off" in n else "estimate"))
+                               basis=("estimate" if "now" not in n or "off" not in n else
+                                      "counted, now from the last billed size"
+                                      if info.get("bg_now_from") else "counted")))
     except Exception:
         pass
     return {"apply": ok, "info": info}

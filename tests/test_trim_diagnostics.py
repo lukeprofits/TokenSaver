@@ -198,11 +198,11 @@ class TooEarlyTest(unittest.TestCase):
         row["live"]["requests"] = benchmark.LIVE_MIN_REQUESTS
         first, today = benchmark.measured_line([row])
         self.assertIn("-25.0% cheaper (billed $5.00 vs ~$4.00", first)
-        self.assertIn("not shown (no replay", today)
-        row["replay_check"] = {"samples": 9, "sent_tokens": 1000, "bias": 0.01, "abs": 0.02}
+        self.assertIn("not shown (no audited requests", today)
+        row["replay_check"] = {"samples": 9, "measured_tokens": 1000, "bias": 0.01, "abs": 0.02}
         self.assertIn("25.0% cheaper (replay checked", benchmark.measured_line([row])[1])
         row["replay_check"]["bias"] = 0.05
-        self.assertIn("missed what was sent by +5.0%", benchmark.measured_line([row])[1])
+        self.assertIn("missed the measured one by +5.0%", benchmark.measured_line([row])[1])
 
 
 if __name__ == "__main__":

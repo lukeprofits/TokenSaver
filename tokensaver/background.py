@@ -163,13 +163,40 @@ def _signature_chars(x) -> int:
     return 0
 
 
+# An image bills by its pixels, not its base64 characters: about 1,600 tokens at the
+# standard size limit (docs: vision, tokens = width * height / 750). Priced as text, one
+# screenshot looked like ~50K tokens: on 2026-12-16 an old part of 24 messages, mostly
+# one image, was estimated at 75K tokens (real: ~20K), and the trim that replaced it
+# made each of the next 102 requests ~31K tokens bigger.
+IMAGE_TOKENS = 1_600
+
+
+def _image_chars(x) -> tuple[int, int]:
+    """(base64 characters, images) in these blocks, nested tool results included."""
+    if isinstance(x, list):
+        got = [_image_chars(v) for v in x]
+        return sum(a for a, _ in got), sum(b for _, b in got)
+    if not isinstance(x, dict):
+        return 0, 0
+    if x.get("type") == "image":
+        src = x.get("source") or {}
+        data = src.get("data") if isinstance(src, dict) else None
+        return (len(data) if isinstance(data, str) else 0), 1
+    if x.get("type") == "tool_result" or "role" in x:
+        return _image_chars(x.get("content"))
+    return 0, 0
+
+
 def size_tokens(messages: list) -> int:
     """Estimated tokens: content at CHARS_PER_TOKEN, thinking signatures at
     their measured rate (they were counted as text before 2026-10-22, which
-    made old parts with much thinking look far bigger than they bill)."""
+    made old parts with much thinking look far bigger than they bill), images
+    at IMAGE_TOKENS each."""
     sig = _signature_chars(messages)
+    img, n_img = _image_chars(messages)
     total = len(json.dumps(messages, ensure_ascii=False))
-    return round((total - sig) / CHARS_PER_TOKEN + sig * SIG_FACTOR(MODEL.get()))
+    return round((total - sig - img) / CHARS_PER_TOKEN + sig * SIG_FACTOR(MODEL.get())
+                 + n_img * IMAGE_TOKENS)
 
 
 def fingerprint(messages: list) -> str:
@@ -501,6 +528,38 @@ def render(messages: list, result_chars: int = RESULT_CHARS, call_chars: int = 8
     return out
 
 
+# Block fields that hold no words: thinking signatures and redacted thinking (base64),
+# ids, markers. Read as text (json.dumps before 2026-12-17) they were 45-85% of the
+# identifier index on 3 sessions' trims (random base64 runs, costly tokens, no use to
+# Claude), and escapes glued words to their neighbours (`\nMR` -> `nMR`).
+_NOT_WRITTEN = {"signature", "data", "id", "tool_use_id", "cache_control", "type", "source"}
+
+
+def _written(x) -> list[str]:
+    """The strings people and tools wrote in a block: its text, tool inputs and tool
+    output, nested results included; never base64 data, signatures or ids."""
+    if isinstance(x, str):
+        return [x]
+    if isinstance(x, list):
+        return [s for v in x for s in _written(v)]
+    if not isinstance(x, dict):
+        return [] if x is None or isinstance(x, bool) else [str(x)]
+    src = x.get("source")
+    text_doc = (isinstance(src, dict) and src.get("type") == "text"
+                and isinstance(src.get("data"), str))      # a document given as plain text
+    return [s for k, v in x.items() if k not in _NOT_WRITTEN
+            for s in (_values(v) if k == "input" else _written(v))] + ([src["data"]] if text_doc else [])
+
+
+def _values(x) -> list[str]:
+    """Every string in a tool's input, whatever its keys are called."""
+    if isinstance(x, dict):
+        return [s for v in x.values() for s in _values(v)]
+    if isinstance(x, list):
+        return [s for v in x for s in _values(v)]
+    return [] if x is None or isinstance(x, bool) else [str(x)]
+
+
 def index(old: list, recent: list, size: int | None = None, shown: str = "") -> str:
     """The identifiers of the old part that neither the recent part nor the
     compacted text (`shown`) already carries, ranked by how often the assistant
@@ -511,14 +570,14 @@ def index(old: list, recent: list, size: int | None = None, shown: str = "") -> 
     said, freq = Counter(), Counter()
     for m in old:
         for x in _items(m):
-            text = json.dumps(x, ensure_ascii=False) if isinstance(x, dict) else str(x)
-            for d in compress.details(text):
+            for d in compress.details("\n".join(_written(x))):
                 freq[d] += 1
                 if m.get("role") == "assistant":
                     said[d] += 1
     present = set()
     for m in recent:
-        present |= compress.details(json.dumps(m, ensure_ascii=False))
+        for x in _items(m):
+            present |= compress.details("\n".join(_written(x)))
     ranked = sorted((d for d in freq if d not in present), key=lambda d: (-said[d], -freq[d], d))
     # Pick the top `size` first (the set the 95.6% recall was measured on),
     # then drop what the compacted text already shows. Filtering first only
