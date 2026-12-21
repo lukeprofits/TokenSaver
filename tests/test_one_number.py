@@ -32,7 +32,8 @@ def at(stamp, rid):
     conn.close()
 
 
-def _session(steps=70, break_at=50, live_cut=20_000, extra_after=None, record=True):
+def _session(steps=70, break_at=50, live_cut=20_000, extra_after=None, record=True, compact_at=None,
+             notes_from=None):
     """A session through TokenSaver. Each step: the developer asks, Claude reads a file (a
     tool call and its ~4K-char output), then answers: two billed requests. A 2-hour break
     before step `break_at` (the cache expires; the replay trims the old tool output there).
@@ -43,7 +44,11 @@ def _session(steps=70, break_at=50, live_cut=20_000, extra_after=None, record=Tr
     number: in the transcript, an assistant message). That is what real sessions look like
     (2026-12-17: the replay of live's trims from that index applied none of them).
     `extra_after`: from that step on, the billed size is 10K above what the messages count:
-    an error the replay check must show."""
+    an error the replay check must show.
+    `compact_at`: Claude Code compacts there (a new history starts with that step), and from
+    then on sends a restored file view as a system message its transcript doesn't keep (30K
+    characters, 7,500 tokens, the way Claude Code 2026-12 does). `notes_from`: such notes start
+    at that step instead, mid-history."""
     sid = str(uuid.uuid4())
     d = Path(tempfile.mkdtemp())
     t = _t.mktime((2026, 12, 1, 9, 0, 0, 0, 0, -1))
@@ -54,7 +59,9 @@ def _session(steps=70, break_at=50, live_cut=20_000, extra_after=None, record=Tr
         gap = 7200 if (i == break_at and content[0]["type"] == "tool_use") else 60
         t += gap
         stamp = _t.strftime("%Y-%m-%dT%H:%M:%SZ", _t.gmtime(t))
-        ctx = COUNT(MODEL, msgs) + FIXED + (10_000 if extra_after is not None and i >= extra_after else 0)
+        notes = notes_from if notes_from is not None else compact_at
+        ctx = (COUNT(MODEL, msgs) + FIXED + (10_000 if extra_after is not None and i >= extra_after else 0)
+               + (7_500 if notes is not None and i >= notes else 0))
         trimmed = live_cut if i >= break_at else 0
         sent = ctx - trimmed
         rd = 0 if gap > 3600 or not prev_sent else min(prev_sent, sent)
@@ -83,6 +90,10 @@ def _session(steps=70, break_at=50, live_cut=20_000, extra_after=None, record=Tr
         return stamp
 
     for i in range(steps):
+        if i == compact_at:
+            rows.append({"type": "system", "subtype": "compact_boundary", "uuid": str(uuid.uuid4()),
+                         "timestamp": _t.strftime("%Y-%m-%dT%H:%M:%SZ", _t.gmtime(t))})
+            msgs = []
         ask = [{"type": "text", "text": f"step {i}: check module {i} " + "and say what changed. " * 10}]
         rows.append({"type": "user", "timestamp": "", "uuid": str(uuid.uuid4()),
                      "message": {"role": "user", "content": ask}})
@@ -141,6 +152,30 @@ class OneNumberTest(unittest.TestCase):
         self.assertGreater(abs(bad["bias"]), benchmark.REPLAY_OK, bad)
         line = benchmark.measured_line([dict(_replay(d), live={"requests": 10_000})])[1]
         self.assertIn("not shown", line)
+
+    def test_each_claude_code_history_has_its_own_floor(self):
+        """Claude Code's notes at the start of each history (the file views it restores after a
+        compaction) aren't in its transcript: each history's floor takes them in (2026-12-18:
+        one floor from the session's start, and the check missed by -22% on two sessions)."""
+        d, _ = _session(compact_at=30)
+        row = _replay(d)
+        self.assertEqual((row["histories"], row["floored_histories"]), (2, 2))
+        self.assertLess(abs(row["replay_check"]["bias"]), 0.01, row["replay_check"])
+        # Negative control: the same notes starting after the history's first break, where no
+        # floor can see them.
+        d, _ = _session(compact_at=30, notes_from=55)
+        bad = _replay(d)
+        self.assertGreater(abs(bad["replay_check"]["bias"]), benchmark.REPLAY_OK, bad["replay_check"])
+        lines = benchmark.measured_line([dict(bad, live={"requests": 10_000})])
+        self.assertIn("not shown", lines[1])
+        self.assertIn("Claude Code's own notes", lines[2])
+
+    def test_a_history_with_no_samples_uses_the_one_before(self):
+        d, _ = _session(compact_at=49)
+        with mock.patch("tokensaver.keepalive.idle_compact_at", return_value=None):
+            row = benchmark.replay(d, COUNT, 200, 900, 70, 0.13)
+        self.assertEqual((row["histories"], row["floored_histories"]), (2, 1))
+        self.assertGreater(row["replay_plain_tokens"], 0)
 
 
 if __name__ == "__main__":

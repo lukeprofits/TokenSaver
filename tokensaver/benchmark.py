@@ -935,9 +935,20 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
                 if hits:
                     live_at[k] = hits.pop(0)
     plain_at: dict[int, int] = {}
-    floor_samples: list[int] = []
-    first_break = next((k for k in range(1, len(reqs))
-                        if sim._ts(reqs[k].timestamp) - sim._ts(reqs[k - 1].timestamp) > after_s), len(reqs))
+    # The floor is measured per Claude Code history (each compaction it makes starts one), before
+    # that history's first break. Claude Code now sends its own notes as mid-conversation system
+    # messages that its transcript doesn't keep, the biggest the file views it restores after a
+    # compaction (28-48K characters, 2026-12-18); one floor from the session's start missed them
+    # in every later history (the replay check -22% on two sessions here).
+    hist_of: list[int] = []
+    for k, e in enumerate(entries):
+        hist_of.append(hist_of[-1] + (e[2] != entries[k - 1][2]) if k else 0)
+    hist_break: dict[int, int] = {}           # history -> its first request after a break
+    for k in range(1, len(reqs)):
+        if hist_of[k] == hist_of[k - 1] and hist_of[k] not in hist_break \
+                and sim._ts(reqs[k].timestamp) - sim._ts(reqs[k - 1].timestamp) > after_s:
+            hist_break[hist_of[k]] = k
+    floor_samples: dict[int, list[int]] = {}
 
     def removed(hist, ours, k=None) -> tuple[int, int] | None:
         a, b = _pair(lambda m: count(model, m), hist, ours)
@@ -946,14 +957,21 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
         sig = bg._signature_chars(hist) - bg._signature_chars(ours)
         if through and k is not None:
             plain_at[k] = a + round(factor * bg._signature_chars(hist))
-            if k < first_break:
-                floor_samples.append(reqs[k].context - (b + round(factor * bg._signature_chars(ours))))
+            if k < hist_break.get(hist_of[k], len(reqs)):
+                floor_samples.setdefault(hist_of[k], []).append(
+                    reqs[k].context - (b + round(factor * bg._signature_chars(ours))))
         return (a - b) + round(factor * sig), sig
 
-    def floor_now() -> int | None:
-        if not floor_samples:
+    def floor_at(k: int) -> int | None:
+        """The floor of request k's history; one with no samples yet uses the nearest earlier
+        history that has some, then the nearest later one."""
+        h = hist_of[k]
+        got = (max((x for x in floor_samples if x <= h), default=None)
+               if any(x <= h for x in floor_samples) else min(floor_samples, default=None))
+        if got is None:
             return None
-        return max(sorted(floor_samples)[len(floor_samples) // 2], 0)
+        xs = sorted(floor_samples[got])
+        return max(xs[len(xs) // 2], 0)
 
     short: list[dict] = []          # shorter breaks priced as if trimmed (never applied)
     short_skipped = 0               # ... not priced because the rate limit was busy
@@ -981,7 +999,7 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
         n_new += round(factor * bg._signature_chars(new))
         # system + tools: not in the count (for a TokenSaver session, the floor
         # measured before its first break: its usage is already trimmed)
-        floor = (floor_now() or 0) if through else max(r.context - n_now, 0)
+        floor = (floor_at(k) or 0) if through else max(r.context - n_now, 0)
         s_now, s_new = n_now + floor, n_new + floor
         p = prices[k]
         w = cachettl.write_price(p, ours_ttls[k])
@@ -1144,11 +1162,11 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
             bump_events.append((last, n))
 
     if through:
-        if not plain_at or floor_now() is None:
+        if not plain_at or not floor_samples:
             return {"skipped": "went through TokenSaver and could not be rebuilt (no counts)",
                     "through_tokensaver": True}
-        fl = floor_now()
-        plain = [max(v + fl, 1) for v in fill(plain_at)]
+        floors = [floor_at(k) for k in range(len(reqs))]
+        plain = [max(v + fl, 1) for v, fl in zip(fill(plain_at), floors)]
     else:
         plain = [r.context for r in reqs]
     ours = [max(s - x, 1) for s, x in zip(plain, rem)]
@@ -1284,7 +1302,8 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
             "write_5m_tokens": sum(r.write_5m for r in reqs), "write_1h_tokens": sum(r.write_1h for r in reqs),
             "through_tokensaver": through,
             **({"live": live_facts(d.session.path.stem)} if through else {}),
-            **({"floor_tokens": floor_now(), "replay_plain_tokens": sum(plain),
+            **({"floor_tokens": sorted(floors)[len(floors) // 2], "histories": hist_of[-1] + 1,
+                "floored_histories": len(floor_samples), "replay_plain_tokens": sum(plain),
                 "replay_ours_tokens": sum(ours)} if through else {})}
 
 
@@ -1546,6 +1565,11 @@ def measured_line(rows: list[dict]) -> list[str]:
     else:
         out.append(f"   today's TokenSaver on them: not shown: the replay's plain Claude Code size missed the measured "
                    f"one by {chk['bias']:+.1%} ({chk['samples']:,} audited requests), so the replay isn't trusted here")
+        # Smaller than measured, across Claude Code's own compactions: most likely its notes sent
+        # mid-history (agent messages, date changes), which its transcript doesn't keep.
+        if chk["bias"] < 0 and any((r.get("histories") or 1) > 1 for r in ts if r.get("replay_check")):
+            out.append("   (likely Claude Code's own notes, sent mid-conversation and not kept in its "
+                       "transcript, so the replay can't count them)")
     if n_kinds and share < COUNTED_MOST:
         out.append("   the live token count wasn't working on most of these requests (see `tokensaver "
                    "proxy --stats` for why), so the saving above is mostly an estimate")
