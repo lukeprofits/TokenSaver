@@ -30,6 +30,7 @@ Local: vault reads only, no API calls.
 from __future__ import annotations
 
 import calendar
+import json
 import sqlite3
 import time
 from dataclasses import dataclass, field
@@ -38,6 +39,7 @@ from . import cachettl, vault
 from .pricing import price_for
 
 MISS_TOKENS = 50_000
+OLD_TRIM_TOKENS = 20_000    # an old audit cutting more content than this had a trim in force
 BYTES_TO_TOKENS = 0.70      # measured: tokens saved per byte saved, 272 audited requests
 
 
@@ -239,15 +241,39 @@ def compute(session_prefix: str = "", since: str = "") -> Bill:
     bumps = conn.execute(q, ("cache_bump", session_prefix + "%", since)).fetchall()
     conn.close()
     d_by: dict = {}
-    for rid, _, session in audits:
+    # The thinking each audit credited back (`thinking_removed`, priced at the low rate then) and
+    # its characters, so the benchmark's check can price it at its own rate. Older audits store
+    # tokens only: characters rebuilt with the rate in force then (`audit.low_rate_at`), None
+    # when that rate isn't known.
+    th_by: dict = {}
+    from . import audit
+    conn = sqlite3.connect(vault.DB_PATH)
+    rates = [(ts, json.loads(m or "{}")) for ts, m in
+             conn.execute("SELECT ts, meta FROM events WHERE kind='thinking_factor' ORDER BY id")]
+    conn.close()
+    for rid, ts, session in audits:
         m = vault.read_meta(rid)
         # Only thinking-fair counts (audit.py, 2026-10-22); `tokens_original` already holds the
         # thinking TokenSaver removed, priced at the rate in use then. Not clamped at 0: a
         # trim that sends more than plain Claude Code is a cost (2026-12-16: one did, by ~31K
         # tokens a request for 102 requests, and the clamp showed them as break-even).
         if m.get("tokens_sent") and m.get("method") == "no_thinking":
-            d_by.setdefault((session, m.get("bytes_in"), m.get("bytes_out")),
-                            int(m["tokens_original"]) - int(m["tokens_sent"]))
+            key = (session, m.get("bytes_in"), m.get("bytes_out"))
+            d_by.setdefault(key, int(m["tokens_original"]) - int(m["tokens_sent"]))
+            tok = int(m.get("thinking_removed") or 0)
+            chars = m.get("thinking_chars_removed")
+            if "thinking_removed" not in m:
+                # Before 2026-11-05 the audit didn't add stripped thinking back at all. With a
+                # trim in force it did strip some (amount unknown: a 909-request history here
+                # read +10.5% when this was taken as 0); without one, nothing strips thinking.
+                trimmed = m.get("bg_cut") is not None or \
+                    int(m.get("tokens_original_nt") or 0) - int(m.get("tokens_sent_nt") or 0) > OLD_TRIM_TOKENS
+                th_by.setdefault(key, (0, None if trimmed else 0))
+                continue
+            if chars is None and tok:
+                rate = audit.low_rate_at(m.get("model"), ts, rates)
+                chars = round(tok / rate) if rate else None
+            th_by.setdefault(key, (tok, 0 if chars is None and not tok else chars))
     rows = []
     for rid, ts, session in raw:
         m = vault.read_meta(rid)
@@ -327,6 +353,7 @@ def compute(session_prefix: str = "", since: str = "") -> Bill:
             # For the benchmark: each main request, matched to its transcript by its usage.
             s.setdefault("main", []).append({"usage": (rd, w, out), "sent": sent, "plain": plain_size,
                                              "rebuild": rebuild, "audited": r["key"] in d_by,
+                                             **({"thinking": th_by[r["key"]]} if r["key"] in th_by else {}),
                                              "how": r.get("how")})
             last[session] = (t, sent)
             ttl_of[session] = ttl

@@ -449,6 +449,22 @@ def signature_factor(model: str | None = None) -> tuple[float, str, dict]:
 _LOW_CACHE: dict = {}
 
 
+def low_rate_at(model: str | None, ts: str, measured: list) -> float | None:
+    """The rate `low_signature_factor` gave at time `ts` (to within its 1-hour cache), from
+    `measured` [(ts, meta)] of `thinking_factor` rows: the lowest in-bounds one for the model
+    in the SIG_WINDOW_DAYS before. None with none in that window: the default was in use, and
+    it has changed over time (0.14 -> 0.264 on 2026-10-30, 0.130 on 2026-12-17)."""
+    try:
+        import calendar
+        t = calendar.timegm(time.strptime(ts[:19], "%Y-%m-%dT%H:%M:%S"))
+        since = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t - SIG_WINDOW_DAYS * 86400))
+    except (TypeError, ValueError):
+        return None
+    got = [m["factor"] for at, m in measured if since <= at[:19] <= ts[:19] and m.get("model") == model
+           and isinstance(m.get("factor"), (int, float)) and SIG_BOUNDS[0] <= m["factor"] <= SIG_BOUNDS[1]]
+    return min(got) if got else None
+
+
 def low_signature_factor(model: str | None) -> float:
     """The LOWEST rate measured for this model on this machine (else the default), for
     crediting TokenSaver with thinking it removed: a saving claim errs low. Measured
@@ -582,13 +598,22 @@ def _backfill(live: dict) -> None:
         pass
 
 
-def _stripped_thinking(job: dict) -> int:
-    """Tokens of thinking in the original request that the sent one no longer carries."""
+def _stripped_chars(job: dict) -> int:
+    """Signature characters of thinking in the original request that the sent one no longer
+    carries."""
     try:
         from . import background
         o = json.loads(job["body"]).get("messages") or []
         s = json.loads(job["sent"]).get("messages") or []
-        chars = background._signature_chars(o) - background._signature_chars(s)
+        return max(background._signature_chars(o) - background._signature_chars(s), 0)
+    except Exception:
+        return 0
+
+
+def _stripped_thinking(job: dict, chars: int | None = None) -> int:
+    """Tokens of thinking in the original request that the sent one no longer carries."""
+    try:
+        chars = _stripped_chars(job) if chars is None else chars
         if chars <= 0:
             return 0
         model = json.loads(job["body"]).get("model")
@@ -636,7 +661,8 @@ def _run(job: dict) -> None:
     # thinking-free, so add it, priced at this model's measured rate. Measured 2026-11-05:
     # without this, a compaction that removed ~15K tokens of thinking and added ~9K of
     # content showed as -5% in the status line.
-    thinking_removed = _stripped_thinking(job)
+    thinking_chars = _stripped_chars(job)
+    thinking_removed = _stripped_thinking(job, thinking_chars)
     counts = [real + (content_nt[0] - content_nt[1]) + thinking_removed, real]
     rs = job["rstats"]
     # Per-pass attribution, so each pass's token effect is measured, not
@@ -685,6 +711,8 @@ def _run(job: dict) -> None:
                        "attribution_base": "as_built" if base else "original",
                        "method": "no_thinking", "tokens_original_nt": content_nt[0],
                        "tokens_sent_nt": content_nt[1], "thinking_removed": thinking_removed,
+                       # in characters too, so a check can price it at another rate (benchmark)
+                       "thinking_chars_removed": thinking_chars,
                        **({"event_id": job["backfill"]} if job.get("backfill") else {})},
                  index=False)
     job["ok"] = True

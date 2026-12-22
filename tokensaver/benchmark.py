@@ -175,13 +175,16 @@ def _items(m: dict) -> list:
     return list(c) if isinstance(c, list) else [{"type": "text", "text": c if isinstance(c, str) else ""}]
 
 
-def countable(messages: list, strict: dict | set | None = None) -> tuple[list, dict]:
+def countable(messages: list, strict: dict | set | None = None,
+              system_ok: bool = True) -> tuple[list, dict]:
     """(a copy count_tokens accepts, {"converted", "moved", "placeholder", "stray", "duplicate",
-    "empty", "merged", "trailing_thinking"}). Every rule the counter has refused a history for is checked here
-    first, so a known problem never costs a refused count.
+    "empty", "merged", "trailing_thinking", "notes_as_text"}). Every rule the counter has refused a
+    history for is checked here first, so a known problem never costs a refused count.
     `strict`: canonical-JSON hash of a message a 400 named -> level. 1: only basic block types
-    and fields; 2: every block of it as text (its tool calls too, so their results become
-    text as well). A set means level 1 for each."""
+    and fields (a system message: user text); 2: every block of it as text (its tool calls too,
+    so their results become text as well). A set means level 1 for each.
+    `system_ok`: False for a model that takes no system messages; Claude Code sends that model
+    each note as user text in `<system-reminder>` (Haiku 4.5, 2026-12-21), and so is it here."""
     rep: dict = {}
     levels = dict.fromkeys(strict, 1) if isinstance(strict, set) else (strict or {})
     out = []
@@ -189,8 +192,15 @@ def countable(messages: list, strict: dict | set | None = None) -> tuple[list, d
     for n, m in enumerate(messages):
         lvl = levels.get(_msg_hash(m), 0) if levels else 0
         role = m.get("role")
+        items = _items(m)
+        if role == "system" and (lvl or not system_ok):
+            rep["notes_as_text"] = rep.get("notes_as_text", 0) + 1
+            role = "user"
+            if not system_ok:
+                items = [dict(b, text=f"<system-reminder>\n{b['text']}\n</system-reminder>")
+                         if isinstance(b, dict) and b.get("type") == "text" else b for b in items]
         content = []
-        for b in _items(m):
+        for b in items:
             if lvl >= 2 and isinstance(b, dict) and b.get("type") != "text":
                 rep["converted"] = rep.get("converted", 0) + 1
                 b = _as_text(b)
@@ -281,7 +291,26 @@ def countable(messages: list, strict: dict | set | None = None) -> tuple[list, d
             kept[-1]["content"] += m["content"]
         else:
             kept.append(m)
-    out = kept
+    # Claude Code's notes (`transcripts.NOTE_TYPES`) are system messages, which the API takes
+    # only right after a user turn and before a reply (or last). Checked here, after every repair
+    # above: a reply of thinking only (interrupted) is emptied and dropped, which left its note
+    # before the next user turn, and every later count in that history refused (2026-12-21: 116
+    # requests in one session, 257 in another). A misplaced note is counted as user text, after
+    # that turn's tool results.
+    out = []
+    for i, m in enumerate(kept):
+        if m["role"] == "system" and not (
+                i and kept[i - 1]["role"] == "user"
+                and (i == len(kept) - 1 or kept[i + 1]["role"] == "assistant")):
+            rep["notes_as_text"] = rep.get("notes_as_text", 0) + 1
+            m = dict(m, role="user")
+        if out and out[-1]["role"] == m["role"] == "user":
+            rep["merged"] = rep.get("merged", 0) + 1
+            both = out[-1]["content"] + m["content"]
+            out[-1]["content"] = ([b for b in both if isinstance(b, dict) and b.get("type") == "tool_result"]
+                                  + [b for b in both if not (isinstance(b, dict) and b.get("type") == "tool_result")])
+        else:
+            out.append(m)
     rep["_origin"] = [m.pop("_src") for m in out]
     return out, rep
 
@@ -342,6 +371,7 @@ SAMPLE_BUDGET_S = 60
 RATE_BUDGET_S = 15 * 60
 BUSY_S = 120                 # after a sample gives up, skip optional samples this long
 _MSG_INDEX = re.compile(r"messages\.(\d+)")
+NO_SYSTEM = "role 'system' is not supported on this model"
 
 
 class Counter:
@@ -371,16 +401,22 @@ class Counter:
         self.rejections: list[dict] = []
         self.strict: dict[str, int] = {}
         self.escalated: dict[int, int] = {}      # strict level -> messages raised to it
+        self.no_system: set = set()              # models whose counts refused a system message
 
     def __call__(self, model: str, messages: list, thinking: bool = False, patient: bool = False) -> int | None:
         self.calls += 1
         budget = RATE_BUDGET_S if patient else SAMPLE_BUDGET_S
         first = None
         for attempt in range(5):
-            fixed, rep = countable(messages, self.strict)
+            fixed, rep = countable(messages, self.strict, system_ok=model not in self.no_system)
             body = audit.payload(json.dumps({"model": model, "messages": fixed}).encode(),
                                  no_thinking=not thinking)
             tokens, err = self.count_body(body, budget=budget)
+            if tokens is None and NO_SYSTEM in err and model not in self.no_system:
+                # Haiku 4.5 (2026-12-21): Claude Code sends it no system messages, so neither
+                # does any later count for this model. The counter decides, not a list of names.
+                self.no_system.add(model)
+                continue
             if tokens is not None:
                 for k, v in rep.items():
                     if not k.startswith("_"):
@@ -1240,12 +1276,36 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
         # applied, and the check measured plain against sent (+34.7% on this machine).
         measured = [live_at[k]["plain"] if live_at[k] else reqs[k].context for k in range(len(reqs))]
         audited = [k for k in range(len(reqs)) if live_at[k] and live_at[k].get("audited")]
-        meas_n = sum(measured[k] for k in audited)
+        # The live plain size credits thinking TokenSaver stripped at the LOWEST rate measured
+        # here (`audit.low_signature_factor`: live claims err low); the replay prices it at
+        # `factor`. For the check only, the measured side's stripped thinking is priced at
+        # `factor` too, or the check tests that rate gap (2026-12-22: +1.3% to +2.6% a session,
+        # all of the +2.5% on one). Where its characters aren't known, the request is left out.
+        unpriced = 0
+        checked, seen = [], list(measured)     # the check's copy; today's figure keeps `measured`
+        for k in audited:
+            tok, chars = live_at[k].get("thinking") or (0, 0)
+            if chars is None:
+                unpriced += 1
+                continue
+            seen[k] += round(factor * chars) - tok
+            checked.append(k)
+        meas_n = sum(seen[k] for k in checked)
         if meas_n:
-            err = sum(plain[k] - measured[k] for k in audited)
-            abs_err = sum(abs(plain[k] - measured[k]) for k in audited)
-            check = {"samples": len(audited), "measured_tokens": meas_n,
-                     "bias": round(err / meas_n, 4), "abs": round(abs_err / meas_n, 4)}
+            err = sum(plain[k] - seen[k] for k in checked)
+            abs_err = sum(abs(plain[k] - seen[k]) for k in checked)
+            by_h: dict = {}
+            for k in checked:
+                h = by_h.setdefault(hist_of[k], [0, 0, 0])
+                h[0] += 1
+                h[1] += seen[k]
+                h[2] += plain[k] - seen[k]
+            check = {"samples": len(checked), "measured_tokens": meas_n,
+                     "bias": round(err / meas_n, 4), "abs": round(abs_err / meas_n, 4),
+                     "unpriced": unpriced,
+                     # each Claude Code history's part, to trace a session's leftover
+                     "by_history": [{"history": h, "samples": n, "measured_tokens": t, "bias": round(e / t, 4)}
+                                    for h, (n, t, e) in sorted(by_h.items()) if t]}
         other = [max(measured[k] - rem[k], 1) for k in range(len(reqs))]
         side_real = live_bill["real"] - live_bill.get("main_real", 0.0) - live_bill.get("bumps", 0.0)
         bumped = {k for k in range(1, len(reqs))
@@ -1275,6 +1335,7 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
                       for r in trims],
             "no_trim": no_trim, "short_trims": short_out, "short_skipped": short_skipped,
             "transcript_duplicates": tinfo.get("duplicates", 0),
+            "claude_code_notes": dict(tinfo.get("notes") or {}),     # by type (`transcripts.NOTE_TYPES`)
             # plain Claude Code and TokenSaver: one of the two is what was billed (`actual_source`:
             # "plain" = a session without TokenSaver, "billed" = through it, from the proxy's
             # record), the other is that bill with only the difference priced.
@@ -1516,6 +1577,8 @@ def _too_early(n: int) -> str:
 # coworker's 1,620 requests had 0 counted, and the line claimed the proxy's counts).
 COUNTED_OK, COUNTED_MOST = 0.9, 0.5
 REPLAY_OK = 0.02   # the replay's plain size must match the measured one within 2% before today's is shown
+SESSION_OK = 0.05      # ... and every session with SESSION_MIN audited requests within 5%
+SESSION_MIN = 100
 
 
 def replay_check(rows: list[dict]) -> dict | None:
@@ -1525,9 +1588,14 @@ def replay_check(rows: list[dict]) -> dict | None:
     if not xs:
         return None
     n = sum(x["measured_tokens"] for x in xs)
+    # One overall figure can hide sessions off in opposite directions (2026-12-21: overall +0.0%
+    # from -11.2% and +4.0%), so each session with enough audited requests must match
+    # too (a share of the tokens let a 387-request session at -11.2% through).
+    off = [x["bias"] for x in xs if x["samples"] >= SESSION_MIN and abs(x["bias"]) > SESSION_OK]
     return {"samples": sum(x["samples"] for x in xs), "measured_tokens": n,
             "bias": sum(x["bias"] * x["measured_tokens"] for x in xs) / n,
-            "abs": sum(x["abs"] * x["measured_tokens"] for x in xs) / n}
+            "abs": sum(x["abs"] * x["measured_tokens"] for x in xs) / n,
+            "sessions_off": sorted(off, key=abs, reverse=True)}
 
 
 def measured_line(rows: list[dict]) -> list[str]:
@@ -1559,6 +1627,12 @@ def measured_line(rows: list[dict]) -> list[str]:
     today = sum(r.get("today_cost", r["ours_cost"]) for r in ts)
     if chk is None:
         out.append("   today's TokenSaver on them: not shown (no audited requests to check the replay against)")
+    elif abs(chk["bias"]) <= REPLAY_OK and chk.get("sessions_off"):
+        off = chk["sessions_off"]
+        out.append(f"   today's TokenSaver on them: not shown: the replay matches the measured plain Claude Code "
+                   f"size overall ({chk['bias']:+.1%}), but {len(off)} session{'s' * (len(off) > 1)} missed it by "
+                   + ", ".join(f"{b:+.1%}" for b in off)
+                   + f" (each with {SESSION_MIN}+ audited requests must be within {SESSION_OK:.0%})")
     elif abs(chk["bias"]) <= REPLAY_OK:
         out.append(f"   today's TokenSaver on them: {_pct(today, plain):.1f}% cheaper (replay checked: its plain "
                    f"Claude Code size matches the measured one to {chk['bias']:+.1%}, {chk['samples']:,} audited requests)")

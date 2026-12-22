@@ -204,6 +204,22 @@ class TooEarlyTest(unittest.TestCase):
         row["replay_check"]["bias"] = 0.05
         self.assertIn("missed the measured one by +5.0%", benchmark.measured_line([row])[1])
 
+    def test_one_overall_check_cannot_hide_a_big_session(self):
+        # 2026-12-21: overall +0.0% from sessions at -11.2% and +4.0%.
+        def row(bias, n, k=387):
+            return {"through_tokensaver": True, "plain_cost": 4.0, "ours_cost": 3.0, "today_cost": 3.0,
+                    "actual_source": "billed", "live": {"requests": benchmark.LIVE_MIN_REQUESTS},
+                    "replay_check": {"samples": k, "measured_tokens": n, "bias": bias, "abs": abs(bias)}}
+        rows = [row(-0.112, 1000), row(0.075, 1500)]
+        self.assertAlmostEqual(benchmark.replay_check(rows)["bias"], 0.0, places=3)
+        line = benchmark.measured_line(rows)[1]
+        self.assertIn("not shown", line)
+        self.assertIn("2 sessions missed it by -11.2%, +7.5%", line)
+        small = [row(-0.30, 50, k=99), row(0.006, 2000)]   # under 100 audited requests
+        self.assertIn("replay checked", benchmark.measured_line(small)[1])
+        within = [row(-0.04, 1000), row(0.03, 1300)]
+        self.assertIn("replay checked", benchmark.measured_line(within)[1])
+
 
 if __name__ == "__main__":
     unittest.main()

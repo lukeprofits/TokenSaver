@@ -33,7 +33,7 @@ def at(stamp, rid):
 
 
 def _session(steps=70, break_at=50, live_cut=20_000, extra_after=None, record=True, compact_at=None,
-             notes_from=None):
+             notes_from=None, agent_notes=False, stripped=None, store_chars=True, old_audit=False):
     """A session through TokenSaver. Each step: the developer asks, Claude reads a file (a
     tool call and its ~4K-char output), then answers: two billed requests. A 2-hour break
     before step `break_at` (the cache expires; the replay trims the old tool output there).
@@ -48,7 +48,14 @@ def _session(steps=70, break_at=50, live_cut=20_000, extra_after=None, record=Tr
     `compact_at`: Claude Code compacts there (a new history starts with that step), and from
     then on sends a restored file view as a system message its transcript doesn't keep (30K
     characters, 7,500 tokens, the way Claude Code 2026-12 does). `notes_from`: such notes start
-    at that step instead, mid-history."""
+    at that step instead, mid-history.
+    `agent_notes`: before each step's tool call, another Claude session's message (2K
+    characters), sent as a system message and kept in the transcript as a `rendered` note.
+    `stripped`: after the break, live's trim stripped that many signature characters of thinking,
+    which plain Claude Code pays for at the true rate (0.13 here) but the audit credits back at
+    the lowest one measured (0.082), as the real audit does. `store_chars`: False for an audit
+    from before 2026-12-22, which stored the tokens only. `old_audit`: an audit from before
+    2026-11-05, which added no stripped thinking back and has no `thinking_removed` field."""
     sid = str(uuid.uuid4())
     d = Path(tempfile.mkdtemp())
     t = _t.mktime((2026, 12, 1, 9, 0, 0, 0, 0, -1))
@@ -83,9 +90,19 @@ def _session(steps=70, break_at=50, live_cut=20_000, extra_after=None, record=Tr
                           "cache_creation_input_tokens": w,
                           "cache_creation": {"ephemeral_1h_input_tokens": w}}}))
             if n % 4 == 0:
-                at(stamp, vault.record("token_audit", tool="proxy", session_id=sid, index=False, meta={
+                th = {}
+                if stripped and trimmed and old_audit:
+                    # before 2026-11-05: no thinking credited back at all, a trim in force
+                    th = {"bg_cut": 2 * break_at + 1, "tokens_original_nt": ctx, "tokens_sent_nt": sent,
+                          "thinking_removed": 0}        # (dropped below: only sets tokens_original)
+                elif stripped and trimmed:
+                    low = round(0.082 * stripped)
+                    th = {"thinking_removed": low, "model": MODEL,
+                          **({"thinking_chars_removed": stripped} if store_chars else {})}
+                at(stamp, vault.record("token_audit", tool="proxy", session_id=sid, index=False, meta=dict({
                     "method": "no_thinking", "bytes_in": bi, "bytes_out": bo,
-                    "tokens_original": ctx, "tokens_sent": sent}))
+                    "tokens_original": ctx - (round(0.13 * stripped) - th["thinking_removed"] if th else 0),
+                    "tokens_sent": sent}, **{k: v for k, v in th.items() if not (old_audit and k == "thinking_removed")})))
         prev_sent, n = sent, n + 1
         return stamp
 
@@ -98,9 +115,16 @@ def _session(steps=70, break_at=50, live_cut=20_000, extra_after=None, record=Tr
         rows.append({"type": "user", "timestamp": "", "uuid": str(uuid.uuid4()),
                      "message": {"role": "user", "content": ask}})
         msgs.append({"role": "user", "content": ask})
+        asked = rows[-1]
+        if agent_notes:
+            text = f"Another Claude session sent a message while you were working: step {i} " + "x" * 2_000
+            rows.append({"type": "attachment", "attachment": {"type": "queued_command", "commandMode": "prompt"},
+                         "renderedRole": "system", "timestamp": "",
+                         "rendered": [{"content": f"<system-reminder>\n{text}\n</system-reminder>"}]})
+            msgs.append({"role": "system", "content": [{"type": "text", "text": text}]})
         call = [{"type": "tool_use", "id": f"toolu_{i:04d}", "name": "Read",
                  "input": {"file_path": f"/src/module_{i}.py"}}]
-        rows[-1]["timestamp"] = billed(i, f"a{i}", call)
+        asked["timestamp"] = billed(i, f"a{i}", call)
         result = [{"type": "tool_result", "tool_use_id": f"toolu_{i:04d}", "content": OUTPUT}]
         rows.append({"type": "user", "timestamp": rows[-1]["timestamp"], "uuid": str(uuid.uuid4()),
                      "message": {"role": "user", "content": result}})
@@ -118,6 +142,19 @@ def _replay(d):
 
 
 class OneNumberTest(unittest.TestCase):
+    def test_claude_code_notes_are_counted_in_the_replay(self):
+        """Notes Claude Code sends mid-history (here an agent message every step) are in the
+        billed size; the replay counts them from the transcript's `rendered` text. Without
+        them (the loader before 2026-12-21) it misses."""
+        d, _ = _session(agent_notes=True)
+        row = _replay(d)
+        self.assertLess(abs(row["replay_check"]["bias"]), 0.01, row["replay_check"])
+        self.assertEqual(row["claude_code_notes"], {"queued_command": 70})
+        from tokensaver import transcripts
+        with mock.patch.object(transcripts, "NOTE_TYPES", set()):
+            blind = _replay(d)
+        self.assertGreater(abs(blind["replay_check"]["bias"]), benchmark.REPLAY_OK, blind["replay_check"])
+
     def test_the_benchmark_and_the_live_bill_agree(self):
         d, sid = _session()
         row = _replay(d)
@@ -169,6 +206,64 @@ class OneNumberTest(unittest.TestCase):
         lines = benchmark.measured_line([dict(bad, live={"requests": 10_000})])
         self.assertIn("not shown", lines[1])
         self.assertIn("Claude Code's own notes", lines[2])
+
+    def test_stripped_thinking_is_priced_at_the_replays_rate_in_the_check(self):
+        """The audit credits stripped thinking at the lowest rate measured (live claims err low);
+        the replay prices it at its own. The check compares like with like (2026-12-22: the gap
+        was +1.3% to +2.6% a session)."""
+        def check(**k):
+            d, _ = _session(compact_at=30, stripped=100_000, **k)
+            return _replay(d)["replay_check"]
+        good = check()
+        self.assertLess(abs(good["bias"]), 0.01, good)
+        self.assertEqual(good["unpriced"], 0)
+        n = sum(h["measured_tokens"] for h in good["by_history"])
+        self.assertEqual(len(good["by_history"]), 2)
+        self.assertAlmostEqual(sum(h["bias"] * h["measured_tokens"] for h in good["by_history"]) / n,
+                               good["bias"], places=3)
+        # An audit from before the characters were stored: rebuilt with the low rate then in force.
+        at("2026-11-13T21:11:40Z", vault.record("thinking_factor", tool="proxy", index=False,
+                                                 meta={"model": MODEL, "factor": 0.082}))
+        rebuilt = check(store_chars=False)
+        self.assertLess(abs(rebuilt["bias"]), 0.01, rebuilt)
+        # Negative control: the rate taken as the replay's own, so nothing is repriced.
+        at("2026-11-14T00:00:00Z", vault.record("thinking_factor", tool="proxy", index=False,
+                                                 meta={"model": MODEL, "factor": 0.20}))
+        with mock.patch("tokensaver.audit.low_rate_at", return_value=0.13):
+            blind = check(store_chars=False)
+        self.assertGreater(blind["bias"], benchmark.REPLAY_OK, blind)
+
+    def test_stripped_thinking_of_unknown_rate_is_left_out_of_the_check(self):
+        conn = sqlite3.connect(vault.DB_PATH)
+        conn.execute("DELETE FROM events WHERE kind='thinking_factor'")     # no rate measured yet
+        conn.commit()
+        conn.close()
+        d, _ = _session(stripped=100_000, store_chars=False)
+        chk = _replay(d)["replay_check"]
+        self.assertGreater(chk["unpriced"], 0)
+        self.assertLess(abs(chk["bias"]), 0.01, chk)
+
+    def test_old_audits_that_cant_say_what_thinking_a_trim_stripped_are_left_out(self):
+        """Before 2026-11-05 the audit added no stripped thinking back. Taken as 0, a 909-request
+        history here read +10.5% (2026-12-22); with a trim in force it is unknown."""
+        d, _ = _session(compact_at=30, stripped=300_000, old_audit=True)
+        chk = _replay(d)["replay_check"]
+        self.assertGreater(chk["unpriced"], 0)
+        self.assertGreater(chk["samples"], 0, "old audits without a trim still count")
+        self.assertLess(abs(chk["bias"]), 0.01, chk)
+        # Negative control: the v33 rule (a missing field read as nothing stripped).
+        real = bill.compute
+
+        def as_v33(*a, **k):
+            b = real(*a, **k)
+            for s in b.sessions.values():
+                for r in s.get("main") or []:
+                    if r.get("thinking") == (0, None):
+                        r["thinking"] = (0, 0)
+            return b
+        with mock.patch.object(bill, "compute", as_v33):
+            blind = _replay(d)["replay_check"]
+        self.assertGreater(blind["bias"], benchmark.REPLAY_OK, blind)
 
     def test_a_history_with_no_samples_uses_the_one_before(self):
         d, _ = _session(compact_at=49)

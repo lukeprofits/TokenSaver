@@ -32,6 +32,25 @@ class ThinkingCreditTest(unittest.TestCase):
         with mock.patch.object(audit, "low_signature_factor", return_value=0.12):
             self.assertEqual(audit._stripped_thinking({"body": body(orig), "sent": body(sent)}), 1200)
 
+    def test_the_removed_characters_are_measured_too(self):
+        orig = [{"role": "user", "content": "a"}, {"role": "assistant", "content": [thinking(10_000)]}]
+        sent = [{"role": "user", "content": "a"}, {"role": "assistant", "content": [{"type": "text", "text": "x"}]}]
+        job = {"body": body(orig), "sent": body(sent)}
+        self.assertEqual(audit._stripped_chars(job), 10_000)
+        self.assertEqual(audit._stripped_chars({"body": body(orig), "sent": body(orig)}), 0)
+
+    def test_the_low_rate_as_of_a_time(self):
+        m = lambda f, model="claude-opus-5-5": {"model": model, "factor": f}     # noqa: E731
+        rows = [("2026-10-30T20:27:46Z", m(0.125)), ("2026-11-13T21:11:40Z", m(0.082)),
+                ("2026-11-20T00:00:00Z", m(0.6)), ("2026-11-21T00:00:00Z", m(0.05, "claude-sonnet-5-5"))]
+        self.assertIsNone(audit.low_rate_at("claude-opus-5-5", "2026-10-29T00:00:00Z", rows), "the default then")
+        self.assertEqual(audit.low_rate_at("claude-opus-5-5", "2026-11-01T00:00:00Z", rows), 0.125)
+        self.assertEqual(audit.low_rate_at("claude-opus-5-5", "2026-12-01T00:00:00Z", rows), 0.082,
+                         "out-of-bounds and other models' rates are ignored")
+        self.assertEqual(audit.low_rate_at("claude-opus-5-5", "2026-12-31T00:00:00Z", rows), 0.082,
+                         "the 0.125 is past the 60-day window")
+        self.assertIsNone(audit.low_rate_at("claude-opus-5-5", "2027-03-01T00:00:00Z", rows))
+
     def test_low_rate_never_above_the_default(self):
         rows = [({"model": "claude-opus-5-5", "factor": f},) for f in (0.4, 0.3)]
         fake = mock.MagicMock()

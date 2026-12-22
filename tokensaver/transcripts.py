@@ -188,6 +188,52 @@ def _request(rec: dict, u: dict) -> Request:
     )
 
 
+# Claude Code's own notes (2.1.287): it sends them as mid-conversation `role:"system"` messages
+# (or as reminder text in a user turn), and its transcript keeps each one's text as an
+# `attachment` record's `rendered`, with `renderedRole`. Only the types measured against the
+# requests the proxy stored (2026-12-21, 7 days, every session) go into the history: each was
+# found in the next request (system ones without the `<system-reminder>` wrapper, each part
+# unwrapped on its own; user ones with it) and still there 20 requests later. Left out:
+# background-task notifications (5 of 14 sent). Before this, the replay missed up to 360K
+# characters of agent messages in one session (the check off by -24%), and the file views
+# Claude Code restores after a compaction (up to 278K). `experiments/transcript_fidelity.py`
+# checks the result against the stored requests: rebuilt / sent median 88.7% -> 99.5%.
+NOTE_TYPES = {"file", "environment", "silent_turn_reminder", "edited_text_file", "queued_command",
+              "plan_mode", "date", "plan_mode_exit", "plan_mode_reentry", "compact_file_reference", "auto_mode",
+              "plan_file_reference", "deferred_tools_delta", "agent_listing_delta", "model",
+              "instructions", "session_context", "remote_session_change", "hook_success",
+              "invoked_skills", "skill_listing"}
+_WRAP = ("<system-reminder>\n", "\n</system-reminder>")
+
+
+def _note(rec: dict) -> tuple[str, str, str] | None:
+    """(type, role, text as sent) for a Claude Code note that is sent, or None."""
+    a = rec.get("attachment")
+    rendered, role = rec.get("rendered"), rec.get("renderedRole")
+    if not isinstance(a, dict) or not isinstance(rendered, list) or role not in ("system", "user"):
+        return None
+    t = a.get("type")
+    if t not in NOTE_TYPES or (t == "queued_command" and a.get("commandMode") == "task-notification"):
+        return None
+    parts = [x["content"] for x in rendered if isinstance(x, dict) and isinstance(x.get("content"), str)]
+    if role == "system":                  # each part is wrapped on its own (a file view: call, result)
+        parts = [x[len(_WRAP[0]):-len(_WRAP[1])] if x.startswith(_WRAP[0]) and x.endswith(_WRAP[1]) else x
+                 for x in parts]
+    text = "\n".join(parts)
+    return (t, role, text) if text.strip() else None
+
+
+def _as_sent(block):
+    """A tool call as Claude Code sent it: its transcript writes the plan into ExitPlanMode's
+    input (`plan`, `planFilePath`), but the request carries `{}` (5 of 5 stored requests,
+    2026-12-21; one plan here was 263K characters, counted on every later request). An input
+    without `planFilePath` (older Claude Code, where the plan was the input) is kept."""
+    if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name") == "ExitPlanMode" \
+            and isinstance(block.get("input"), dict) and "planFilePath" in block["input"]:
+        return dict(block, input={k: v for k, v in block["input"].items() if k not in ("plan", "planFilePath")})
+    return block
+
+
 def api_history(path: Path, info: dict | None = None) -> tuple[list[dict], list[tuple[int, Request, int]]]:
     """(messages, requests) for the main conversation, in one pass so they
     always line up: `messages` as the API sees them (consecutive same-role
@@ -196,8 +242,10 @@ def api_history(path: Path, info: dict | None = None) -> tuple[list[dict], list[
     both. At Claude Code's own compaction (`compact_boundary`) the history
     starts over, as the API's does; the index restarts with it, so a request
     sends `messages[epoch_start:epoch_start + n]` (see `request_messages`).
-    `info`, if given, gets "duplicates" (repeated records or tool calls left out)
-    and "boundaries" ([(epoch start, time of Claude Code's compaction)])."""
+    Claude Code's own notes (`NOTE_TYPES`) go in where it sends them, and tool calls are
+    as sent (`_as_sent`).
+    `info`, if given, gets "duplicates" (repeated records or tool calls left out),
+    "boundaries" ([(epoch start, time of Claude Code's compaction)]) and "notes" (by type)."""
     messages: list[dict] = []
     ids: list = []                 # each message's reply id (assistant), kept beside it, never sent
     requests: list[tuple[int, Request, int]] = []
@@ -213,8 +261,26 @@ def api_history(path: Path, info: dict | None = None) -> tuple[list[dict], list[
     dup = 0
     bounds: list = []
     last_user = ""
+    pending: list = []             # Claude Code's notes since the last reply (`_note`)
+    notes: dict = {}               # how many went in, by type
     if info is not None:
-        info["duplicates"], info["boundaries"] = 0, bounds
+        info["duplicates"], info["boundaries"], info["notes"] = 0, bounds, notes
+
+    def flush():
+        """The notes go in where Claude Code puts them: after a user turn, before the next
+        reply (the API's rule for a system message). User notes join that turn."""
+        if not pending or len(messages) <= start or messages[-1]["role"] != "user":
+            return
+        said = [{"type": "text", "text": t} for _, r, t in pending if r == "user"]
+        sys_ = [{"type": "text", "text": t} for _, r, t in pending if r == "system"]
+        if said:
+            messages[-1]["content"] = messages[-1]["content"] + said
+        if sys_:
+            messages.append({"role": "system", "content": sys_})
+            ids.append(None)
+        for t, _, _ in pending:
+            notes[t] = notes.get(t, 0) + 1
+        pending.clear()
     try:
         fh = path.open(errors="replace")
     except OSError:
@@ -231,6 +297,12 @@ def api_history(path: Path, info: dict | None = None) -> tuple[list[dict], list[
                 start = len(messages)
                 calls, results = set(), set()
                 bounds.append((start, rec.get("timestamp")))
+                pending.clear()
+                continue
+            if rec.get("type") == "attachment":
+                note = _note(rec)
+                if note:
+                    pending.append(note)
                 continue
             msg = rec.get("message")
             if not isinstance(msg, dict):
@@ -248,6 +320,7 @@ def api_history(path: Path, info: dict | None = None) -> tuple[list[dict], list[
             if role == "user" and rec.get("timestamp"):
                 last_user = rec["timestamp"]
             if role == "assistant" and mid and mid not in seen:
+                flush()                    # a new reply: what came before it was sent with it
                 seen.add(mid)
                 u = _usage(rec)
                 if u:
@@ -268,7 +341,7 @@ def api_history(path: Path, info: dict | None = None) -> tuple[list[dict], list[
                         dup += 1
                         continue
                     results.add(b["tool_use_id"])
-                kept.append(b)
+                kept.append(_as_sent(b))
             if not kept:
                 continue
             items = kept
