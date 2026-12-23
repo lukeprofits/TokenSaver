@@ -226,7 +226,7 @@ class CounterTest(unittest.TestCase):
             c = benchmark.Counter({"x-api-key": "k"}, rate_per_s=1000)
             self.assertIsNone(c("claude-opus-5-5", [U(TXT("hi"))]))
         self.assertEqual((c.failed, c.rate_limited), (0, 1))
-        self.assertTrue(c.busy(), "optional samples are skipped for a while")
+        self.assertTrue(c.skip_optional(), "optional samples are skipped for a while")
 
     def test_a_deciding_count_waits_longer_than_a_sample(self):
         waited = []

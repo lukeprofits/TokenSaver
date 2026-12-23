@@ -78,7 +78,7 @@ class BusyCounter:
         self.patient.append(patient)
         return self.count(model, msgs)
 
-    def busy(self):
+    def skip_optional(self):
         return self._busy
 
 

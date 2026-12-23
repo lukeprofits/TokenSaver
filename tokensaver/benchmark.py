@@ -54,6 +54,7 @@ file holds numbers only: no paths, prompts or content.
 
 from __future__ import annotations
 
+import bisect
 import collections
 import hashlib
 import json
@@ -369,7 +370,11 @@ def shape(messages: list, index: int | None) -> list:
 # compaction) waits longer, since without it the replay could not decide at all.
 SAMPLE_BUDGET_S = 60
 RATE_BUDGET_S = 15 * 60
-BUSY_S = 120                 # after a sample gives up, skip optional samples this long
+# After a count gives up, this many optional samples are skipped before one is tried again,
+# doubling while they keep giving up. Counted in samples, not seconds: skipping one takes
+# milliseconds, so a 120-second pause skipped 470 of them (2026-12-23: two counts lost to a
+# closed laptop, and most of two sessions guessed).
+EASE_FIRST, EASE_MAX = 3, 24
 _MSG_INDEX = re.compile(r"messages\.(\d+)")
 NO_SYSTEM = "role 'system' is not supported on this model"
 
@@ -390,7 +395,8 @@ class Counter:
         self.refresh, self.auth_lock, self.refreshed = refresh, threading.Lock(), 0
         self.gap, self.next_at, self.lock, self.sleep = 1.0 / rate_per_s, 0.0, threading.Lock(), sleep
         self.calls = self.failed = self.rate_limited = self.attempts = self.skipped_busy = 0
-        self.busy_until = 0.0
+        self._skip = self._ease = 0              # samples still to skip; the last run of skips
+        self.gave_up: dict[str, int] = {}        # why counts gave up: network, 429, overloaded
         # Time spent waiting for Anthropic's rate limit (pacing and backoff), and when that was
         # last said: one silent session took 55 minutes on 2026-12-15 and looked hung.
         self.waited_s, self._unsaid_s, self.say = 0.0, 0.0, print
@@ -412,6 +418,10 @@ class Counter:
             body = audit.payload(json.dumps({"model": model, "messages": fixed}).encode(),
                                  no_thinking=not thinking)
             tokens, err = self.count_body(body, budget=budget)
+            if tokens is not None:
+                with self.lock:
+                    if not self._skip:
+                        self._ease = 0           # counting works again
             if tokens is None and NO_SYSTEM in err and model not in self.no_system:
                 # Haiku 4.5 (2026-12-21): Claude Code sends it no system messages, so neither
                 # does any later count for this model. The counter decides, not a list of names.
@@ -443,7 +453,12 @@ class Counter:
             break
         if err.startswith("rate limited"):
             self.rate_limited += 1
-            self.busy_until = time.time() + BUSY_S       # ease off optional samples for a while
+            why = "network" if "network" in err else "overloaded" if "overloaded" in err else "rate limit"
+            with self.lock:
+                self.gave_up[why] = self.gave_up.get(why, 0) + 1
+                if not self._skip:               # the two counts of a pair give up together: once
+                    self._ease = min(self._ease * 2 or EASE_FIRST, EASE_MAX)
+                    self._skip = self._ease
         else:
             self.failed += 1
             self.errors[err] = self.errors.get(err, 0) + 1
@@ -504,9 +519,14 @@ class Counter:
                 except Exception:
                     pass
 
-    def busy(self) -> bool:
-        """Anthropic's rate limit is saturated right now: optional samples are skipped."""
-        return time.time() < self.busy_until
+    def skip_optional(self) -> bool:
+        """Whether to skip this optional sample, because counts just gave up. Asking uses up
+        one skip."""
+        with self.lock:
+            if not self._skip:
+                return False
+            self._skip -= 1
+            return True
 
     def count_body(self, body: dict, beta: str | None = None,
                    budget: float | None = None) -> tuple[int | None, str]:
@@ -517,7 +537,9 @@ class Counter:
                 h["anthropic-beta"] = ",".join(x for x in (h.get("anthropic-beta"), beta) if x)
             return h
         headers = build()
-        start, attempt, err, renewed = time.time(), 0, "no response", False
+        # The monotonic clock stops while the machine sleeps; the wall clock counted a closed
+        # laptop's 12 minutes as waiting, and the count gave up without one retry.
+        start, attempt, err, renewed = time.monotonic(), 0, "no response", False
         while True:
             with self.lock:
                 wait = max(self.next_at, 0) - time.time()
@@ -553,7 +575,9 @@ class Counter:
             attempt += 1
             backoff = retry_after if retry_after is not None else min(60.0, 2.0 ** attempt)
             backoff *= 1 + random.random() * 0.5               # jitter: not everyone at once
-            if time.time() - start + backoff > (budget if budget is not None else RATE_BUDGET_S):
+            # One retry whatever a lost connection took (a hung request alone can use the budget).
+            if (attempt > 1 or not err.startswith("rate limited (network")) and \
+                    time.monotonic() - start + backoff > (budget if budget is not None else RATE_BUDGET_S):
                 return None, err
             self._wait(backoff)
 
@@ -1010,7 +1034,7 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
         return max(xs[len(xs) // 2], 0)
 
     short: list[dict] = []          # shorter breaks priced as if trimmed (never applied)
-    short_skipped = 0               # ... not priced because the rate limit was busy
+    short_skipped = 0               # ... not priced because counts had just given up
 
     def price_trim(k, r, hist, applied, patient=True):
         """(cand, s_now, s_new, reps) for a trim at request k, or (None, why not). `patient`:
@@ -1069,9 +1093,9 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
                 # A shorter break, priced as if trimmed but never applied: does the minimum break
                 # leave money behind (mostly where a 5-minute cache has already expired)?
                 # Diagnostic only (never applied), so it waits like a sample, not a decision, and
-                # is skipped while Anthropic's limit is busy (measured 2026-12-15: ~500 such
+                # is skipped right after counts gave up (measured 2026-12-15: ~500 such
                 # counts, outside the estimate, on a run that waited ~50 min on one session).
-                if getattr(count, "busy", lambda: False)():
+                if getattr(count, "skip_optional", lambda: False)():
                     short_skipped += 1
                     shadow = None
                 else:
@@ -1116,10 +1140,12 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
                     applied_at.append(k)
                 trims.append(rec)
             ours = None
-            needed = (applied_at and applied_at[-1] == k) or k == len(entries) - 1 or k == 0
+            # The first request of each history and of each stretch after a trim: every estimate
+            # in the stretch builds on one.
+            needed = k == 0 or k == len(entries) - 1 or epoch != epochs[-1]
             sample = k % step == 0
-            if sample and not needed and getattr(count, "busy", lambda: False)():
-                count.skipped_busy += 1           # the rate limit is saturated: interpolate this one
+            if sample and not needed and getattr(count, "skip_optional", lambda: False)():
+                count.skipped_busy += 1           # counts just gave up: estimate this one
                 sample = False
             if sample or needed:
                 ours = passes.rewrite_messages(bg.apply(hist, applied) if applied else hist, aliases="off", exclude=exclude)
@@ -1147,6 +1173,47 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
             else:
                 vals.append(at[max(before)] if before else at[min(after)] if after else 0)
         return vals
+
+    def fill_plain(at: dict[int, int]) -> list[int]:
+        """Plain Claude Code's size per request: counted ones as is, the rest following the
+        history's own growth (its size estimated locally). By history, since a trim doesn't
+        change it. Holding the last count flat read -28% on a history that kept growing, and a
+        history with no count read 0 (2026-12-23)."""
+        upto = [0]
+        for m in messages:
+            upto.append(upto[-1] + bg.size_tokens([m]))
+        local = [max(upto[e[0]] - upto[e[2]], 1) for e in entries]
+        by_h: dict[int, list[int]] = {}
+        for j in sorted(at):
+            by_h.setdefault(hist_of[j], []).append(j)
+        ratio = sum(at.values()) / sum(local[j] for j in at)
+        vals = []
+        for k in range(len(entries)):
+            js = by_h.get(hist_of[k]) or []
+            i = bisect.bisect_right(js, k)
+            a, b = (js[i - 1] if i else None), (js[i] if i < len(js) else None)
+            if a == k:
+                vals.append(at[k])
+            elif a is not None and b is not None:
+                grown = local[b] - local[a]
+                part = (local[k] - local[a]) / grown if grown > 0 else (k - a) / (b - a)
+                vals.append(round(at[a] + (at[b] - at[a]) * part))
+            elif a is not None or b is not None:
+                j = a if a is not None else b
+                vals.append(round(at[j] * local[k] / local[j]))
+            else:
+                vals.append(round(local[k] * ratio))
+        return vals
+
+    def supported(k: int) -> bool:
+        """Whether counts stand close enough around request k for its plain size to be checked:
+        within `step` before it and after it, in its history (nothing after it: before is
+        enough). Always so when no count was lost."""
+        near = [j for j in range(max(k - step, 0), k + 1) if j in plain_at and hist_of[j] == hist_of[k]]
+        if not near:
+            return False
+        after = any(j in plain_at and hist_of[j] == hist_of[k] for j in range(k, min(k + step + 1, len(reqs))))
+        return after or not any(j > k and hist_of[j] == hist_of[k] for j in plain_at)
 
     rem, sig_rem = fill(removed_at), fill(sig_at)
 
@@ -1202,7 +1269,7 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
             return {"skipped": "went through TokenSaver and could not be rebuilt (no counts)",
                     "through_tokensaver": True}
         floors = [floor_at(k) for k in range(len(reqs))]
-        plain = [max(v + fl, 1) for v, fl in zip(fill(plain_at), floors)]
+        plain = [max(v + fl, 1) for v, fl in zip(fill_plain(plain_at), floors)]
     else:
         plain = [r.context for r in reqs]
     ours = [max(s - x, 1) for s, x in zip(plain, rem)]
@@ -1281,7 +1348,9 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
         # `factor`. For the check only, the measured side's stripped thinking is priced at
         # `factor` too, or the check tests that rate gap (2026-12-22: +1.3% to +2.6% a session,
         # all of the +2.5% on one). Where its characters aren't known, the request is left out.
-        unpriced = 0
+        # A request with no count near it (counts lost on the way) has a guessed replay size:
+        # the check would judge the guess, so it is left out and counted.
+        unpriced = uncounted = uncounted_n = 0
         checked, seen = [], list(measured)     # the check's copy; today's figure keeps `measured`
         for k in audited:
             tok, chars = live_at[k].get("thinking") or (0, 0)
@@ -1289,9 +1358,12 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
                 unpriced += 1
                 continue
             seen[k] += round(factor * chars) - tok
+            if not supported(k):
+                uncounted, uncounted_n = uncounted + 1, uncounted_n + seen[k]
+                continue
             checked.append(k)
         meas_n = sum(seen[k] for k in checked)
-        if meas_n:
+        if meas_n or uncounted_n:
             err = sum(plain[k] - seen[k] for k in checked)
             abs_err = sum(abs(plain[k] - seen[k]) for k in checked)
             by_h: dict = {}
@@ -1301,8 +1373,8 @@ def replay(d, count: Counter, step: int, after_s: float, payback: float, factor:
                 h[1] += seen[k]
                 h[2] += plain[k] - seen[k]
             check = {"samples": len(checked), "measured_tokens": meas_n,
-                     "bias": round(err / meas_n, 4), "abs": round(abs_err / meas_n, 4),
-                     "unpriced": unpriced,
+                     "bias": round(err / max(meas_n, 1), 4), "abs": round(abs_err / max(meas_n, 1), 4),
+                     "unpriced": unpriced, "uncounted": uncounted, "uncounted_tokens": uncounted_n,
                      # each Claude Code history's part, to trace a session's leftover
                      "by_history": [{"history": h, "samples": n, "measured_tokens": t, "bias": round(e / t, 4)}
                                     for h, (n, t, e) in sorted(by_h.items()) if t]}
@@ -1577,6 +1649,7 @@ def _too_early(n: int) -> str:
 # coworker's 1,620 requests had 0 counted, and the line claimed the proxy's counts).
 COUNTED_OK, COUNTED_MOST = 0.9, 0.5
 REPLAY_OK = 0.02   # the replay's plain size must match the measured one within 2% before today's is shown
+UNCOUNTED_OK = 0.10    # ... and no more than this share of them left out because counts were lost
 SESSION_OK = 0.05      # ... and every session with SESSION_MIN audited requests within 5%
 SESSION_MIN = 100
 
@@ -1584,17 +1657,20 @@ SESSION_MIN = 100
 def replay_check(rows: list[dict]) -> dict | None:
     """The replay's plain Claude Code size against the one the proxy measured, over all
     sessions that have audited requests."""
-    xs = [r["replay_check"] for r in rows if r.get("replay_check") and r["replay_check"].get("measured_tokens")]
+    xs = [r["replay_check"] for r in rows if r.get("replay_check")
+          and (r["replay_check"].get("measured_tokens") or r["replay_check"].get("uncounted_tokens"))]
     if not xs:
         return None
     n = sum(x["measured_tokens"] for x in xs)
+    lost = sum(x.get("uncounted_tokens") or 0 for x in xs)
     # One overall figure can hide sessions off in opposite directions (2026-12-21: overall +0.0%
     # from -11.2% and +4.0%), so each session with enough audited requests must match
     # too (a share of the tokens let a 387-request session at -11.2% through).
     off = [x["bias"] for x in xs if x["samples"] >= SESSION_MIN and abs(x["bias"]) > SESSION_OK]
     return {"samples": sum(x["samples"] for x in xs), "measured_tokens": n,
-            "bias": sum(x["bias"] * x["measured_tokens"] for x in xs) / n,
-            "abs": sum(x["abs"] * x["measured_tokens"] for x in xs) / n,
+            "bias": sum(x["bias"] * x["measured_tokens"] for x in xs) / max(n, 1),
+            "abs": sum(x["abs"] * x["measured_tokens"] for x in xs) / max(n, 1),
+            "uncounted": sum(x.get("uncounted") or 0 for x in xs), "uncounted_share": lost / max(n + lost, 1),
             "sessions_off": sorted(off, key=abs, reverse=True)}
 
 
@@ -1627,6 +1703,10 @@ def measured_line(rows: list[dict]) -> list[str]:
     today = sum(r.get("today_cost", r["ours_cost"]) for r in ts)
     if chk is None:
         out.append("   today's TokenSaver on them: not shown (no audited requests to check the replay against)")
+    elif chk["uncounted_share"] > UNCOUNTED_OK:
+        out.append(f"   today's TokenSaver on them: not shown: too few token counts got through to check the replay "
+                   f"({chk['uncounted']:,} requests, {chk['uncounted_share']:.0%} of the audited tokens, had none "
+                   "near them); run the benchmark again")
     elif abs(chk["bias"]) <= REPLAY_OK and chk.get("sessions_off"):
         off = chk["sessions_off"]
         out.append(f"   today's TokenSaver on them: not shown: the replay matches the measured plain Claude Code "
@@ -1641,7 +1721,7 @@ def measured_line(rows: list[dict]) -> list[str]:
                    f"one by {chk['bias']:+.1%} ({chk['samples']:,} audited requests), so the replay isn't trusted here")
         # Smaller than measured, across Claude Code's own compactions: most likely its notes sent
         # mid-history (agent messages, date changes), which its transcript doesn't keep.
-        if chk["bias"] < 0 and any((r.get("histories") or 1) > 1 for r in ts if r.get("replay_check")):
+        if chk["bias"] < 0 and not chk["uncounted"] and any((r.get("histories") or 1) > 1 for r in ts if r.get("replay_check")):
             out.append("   (likely Claude Code's own notes, sent mid-conversation and not kept in its "
                        "transcript, so the replay can't count them)")
     if n_kinds and share < COUNTED_MOST:
@@ -1841,24 +1921,28 @@ def trims_lines(rows: list[dict], payback: float, after_min: float = 15) -> list
         out.append(f" trims at shorter breaks ({SHORT_BREAK_S // 60}-{after_min:g} min, priced, not applied; "
                    f"estimate): on an expired cache {_usd(sum(t['value'] for t in cold))} ({len(cold)} breaks), "
                    f"on a warm one that pays back {_usd(sum(t['value'] for t in warm_ok))} ({len(warm_ok)})"
-                   + (f"; {skipped_short} more not priced while Anthropic's rate limit was busy"
+                   + (f"; {skipped_short} more not priced because token counts had just failed"
                       if skipped_short else ""))
     return out
 
 
 def rate_limit_warning(count) -> list[str]:
-    """Counts estimated because Anthropic's rate limit was saturated: given up after waiting,
-    or skipped while it was busy. Interpolated from the counts around them (the same as the
+    """Counts estimated because they gave up (Anthropic's rate limit, or the network: a closed
+    laptop, say), or were skipped right after one did. Interpolated from the counts around them (the same as the
     requests a normal run does not count), so a few cost little; many are worth a rerun."""
     est = count.rate_limited + getattr(count, "skipped_busy", 0)
     if not est:
         return []
     share = est / max(count.calls + getattr(count, "skipped_busy", 0), 1)
-    out = ["", f" {est:,} token counts were estimated because Anthropic's rate limit was busy "
-               f"({count.rate_limited} gave up after waiting, {getattr(count, 'skipped_busy', 0)} skipped while busy)."]
+    whys = getattr(count, "gave_up", None) or {"rate limit": count.rate_limited}
+    names = {"network": "the network connection failed", "rate limit": "Anthropic's rate limit was busy",
+             "overloaded": "Anthropic was overloaded"}
+    out = ["", f" {est:,} token counts were estimated because {' and '.join(names[w] for w in sorted(whys))} "
+               f"({count.rate_limited} gave up, {getattr(count, 'skipped_busy', 0)} skipped right after)."]
     if share > UNRELIABLE_SHARE:
-        out += [f"*** That is {100 * share:.0f}% of the counts: run the benchmark again later for a precise result.",
-                "    The limit is shared by everyone on your account (for example many people running it at once)."]
+        out += [f"*** That is {100 * share:.0f}% of the counts: run the benchmark again later for a precise result."]
+        if "rate limit" in whys:
+            out += ["    The limit is shared by everyone on your account (for example many people running it at once)."]
     return out
 
 
@@ -2131,7 +2215,7 @@ def run(step: int = 8, since: str | None = None, yes: bool = False, out: Path | 
               "counts": {"calls": count.calls, "failed": count.failed, "rate_limited": count.rate_limited,
                          "login_renewed": count.refreshed,
                          "waited_s": round(getattr(count, "waited_s", 0.0), 1),
-                         "skipped_busy": count.skipped_busy,
+                         "skipped_busy": count.skipped_busy, "gave_up": count.gave_up,
                          "attempts": count.attempts, "repairs": count.repairs,
                          "repaired_sessions": count.repaired_sessions,
                          "escalated": {str(k): v for k, v in sorted(count.escalated.items())},

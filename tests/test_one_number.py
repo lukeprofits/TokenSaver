@@ -267,8 +267,10 @@ class OneNumberTest(unittest.TestCase):
 
     def test_a_history_with_no_samples_uses_the_one_before(self):
         d, _ = _session(compact_at=49)
+        # Each history's first request is always counted: here every count of the second is lost.
+        lossy = lambda model, msgs, **k: None if "step 49:" in json.dumps(msgs[:1]) else COUNT(model, msgs)  # noqa: E731
         with mock.patch("tokensaver.keepalive.idle_compact_at", return_value=None):
-            row = benchmark.replay(d, COUNT, 200, 900, 70, 0.13)
+            row = benchmark.replay(d, lossy, 200, 900, 70, 0.13)
         self.assertEqual((row["histories"], row["floored_histories"]), (2, 1))
         self.assertGreater(row["replay_plain_tokens"], 0)
 
